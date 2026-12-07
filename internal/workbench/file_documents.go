@@ -163,7 +163,7 @@ func (state *State) openFileWindow(view *sftpView, location string, local bool) 
 	if state.fileWindows.documents == nil {
 		state.fileWindows.documents = make(map[string]*fileDocument)
 	}
-	name := path.Base(location)
+	name := view.displayFilename(path.Base(location))
 	source := session.Title + " · " + session.Address
 	if local {
 		name = filepath.Base(location)
@@ -186,7 +186,7 @@ func (state *State) openFileWindow(view *sftpView, location string, local bool) 
 		state.fileOpenNotice(view.detached, state.messages.FileWindow.CannotOpen, state.messages.SFTPUnavailable, components.ToastError)
 		return
 	}
-	d.openRemoteWorker(view.openFiles)
+	d.openRemoteWorker(view.acquireFiles())
 	if !d.worker.OpenDocument(location, d.previewLimitBytes()) {
 		delete(state.fileWindows.documents, key)
 		d.worker.Close()
@@ -815,7 +815,7 @@ func (d *fileDocument) openComparisonWindow() error {
 func (d *fileDocument) comparisonConfig() app.Config {
 	base := app.Config{
 		Title: fmt.Sprintf(d.owner.messages.FileWindow.CompareWindowTitle, d.name),
-		Icon:  AppIcon(), Width: 1120, Height: 720, MinWidth: fileWindowMinWidth, MinHeight: fileWindowMinHeight, WindowMode: app.WindowCustomTitlebar, TitlebarHeight: TitlebarHeight, ClearColor: windowClearColor(d.owner.Theme().Background), WindowBorderColor: func() app.Color { return windowClearColor(d.owner.Theme().Background) }, Tree: Tree(),
+		Icon:  AppIcon(), Width: 1120, Height: 720, MinWidth: fileWindowMinWidth, MinHeight: fileWindowMinHeight, WindowMode: app.WindowCustomTitlebar, TitlebarHeight: standaloneTitlebarHeight, ClearColor: windowClearColor(d.owner.Theme().Background), WindowBorderColor: func() app.Color { return windowClearColor(d.owner.pal.windowStroke) }, Tree: Tree(),
 		Paint: d.paintComparison, TextInput: d.comparisonTextInput, OnPointer: d.comparisonPointer,
 		OnKey: d.comparisonKey, OnShortcut: d.comparisonShortcut, OnScroll: d.comparisonScroll,
 		OnCloseRequest: d.requestComparisonClose, OnClosed: d.onComparisonClosed,
@@ -1058,6 +1058,29 @@ func (state *State) closeFileWindows() {
 // ConfirmDocumentClose serializes dirty-document confirmation before closing a
 // source window or quitting. Cancel leaves the application and edits alive.
 func (state *State) ConfirmDocumentClose(allow func()) bool {
+	if state.appAccessBlocked() {
+		dirty := state.hasUnsavedNotes()
+		for _, d := range state.fileWindows.documents {
+			if d != nil && (d.dirty() || d.busy) {
+				dirty = true
+				break
+			}
+		}
+		if !dirty {
+			return false
+		}
+		state.lockUI.error = state.messages.AppLock.UnlockToReview
+		if state.options.Raise != nil {
+			state.options.Raise()
+		}
+		state.afterProfileUnlock = func() {
+			if !state.ConfirmDocumentClose(allow) {
+				allow()
+			}
+		}
+		state.invalidateWindow()
+		return true
+	}
 	if state.confirmNoteClose(func() {
 		if !state.ConfirmDocumentClose(allow) {
 			allow()
@@ -1150,7 +1173,7 @@ func saveLocalDocument(location string, data []byte, revision sftpclient.Revisio
 // Paint stays the document's, which paints the editor and its overlays after
 // the page lays them out.
 func (d *fileDocument) config() app.Config {
-	base := app.Config{Title: d.name + " — " + d.source, Icon: AppIcon(), Width: 1000, Height: 760, MinWidth: fileWindowMinWidth, MinHeight: fileWindowMinHeight, WindowMode: app.WindowCustomTitlebar, TitlebarHeight: TitlebarHeight, ClearColor: windowClearColor(d.owner.Theme().Background), Tree: Tree(), Paint: d.paint, TextInput: d.textInput, OnPointer: d.pointer, OnKey: d.key, OnShortcut: d.shortcut, OnScroll: d.scroll, OnCloseRequest: d.requestClose, OnClosed: d.onClosed}
+	base := app.Config{Title: d.name + " — " + d.source, Icon: AppIcon(), Width: 1000, Height: 760, MinWidth: fileWindowMinWidth, MinHeight: fileWindowMinHeight, WindowMode: app.WindowCustomTitlebar, TitlebarHeight: standaloneTitlebarHeight, ClearColor: windowClearColor(d.owner.Theme().Background), WindowBorderColor: func() app.Color { return windowClearColor(d.owner.pal.windowStroke) }, Tree: Tree(), Paint: d.paint, TextInput: d.textInput, OnPointer: d.pointer, OnKey: d.key, OnShortcut: d.shortcut, OnScroll: d.scroll, OnCloseRequest: d.requestClose, OnClosed: d.onClosed}
 	config := ui.Configure(d.windowPage(), base)
 	config.Paint = base.Paint
 	return config

@@ -41,10 +41,10 @@ type rowEntry struct {
 	version        uint32
 	logicalVersion uint64
 	logicalID      uint64
-	suppressed     bool
 	cursor         int // the column drawn as the cursor block, or -1
 	covered        cellSpan
 	epoch          uint32
+	ligaturesOff   bool
 	cols           int
 	usedCols       int
 	used           uint32 // paint generation that last used the entry
@@ -62,6 +62,10 @@ type rowCache struct {
 	scratch    []byte
 	builds     uint64 // lines prepared so far, to tell reuse from rework
 
+	// ligaturesOff draws every character on its own cell instead of shaping the
+	// row's ligatures; the state sets it before a paint (see terminal_paint.go).
+	ligaturesOff bool
+
 	// Scratch for the highlight rules: the text of a line, the cell each of its
 	// bytes came from, and the color each byte was given.
 	hlText  []byte
@@ -77,6 +81,12 @@ type rowCache struct {
 	logical        map[uint64]*logicalHighlight
 	logicalFree    []*logicalHighlight
 	logicalSerial  uint64
+
+	// Scratch for painting the cursor row with unconfirmed local prediction
+	// overlaid, without mutating the emulator buffer or cached row entries.
+	predEntry rowEntry
+	predCells []term.Cell
+	predMarks []term.Mark
 }
 
 type logicalRowKey struct {
@@ -128,16 +138,22 @@ func (cache *rowCache) end(visible int) {
 // method's composition: they are left out, text and background, because a
 // rectangle painted over a cell does not hide the text already in it.
 func (cache *rowCache) row(line term.Row, cols, cursor int, covered cellSpan, pal *palette, inactive bool, logical ...term.Row) *rowEntry {
-	return cache.rowWithLogical(line, cols, cursor, covered, pal, inactive, logical, false)
+	return cache.rowWithLogical(line, cols, cursor, covered, pal, inactive, logical)
 }
 
-func (cache *rowCache) rowWithLogical(line term.Row, cols, cursor int, covered cellSpan, pal *palette, inactive bool, logical []term.Row, suppressed bool) *rowEntry {
+// rowWithLogical is row with the soft-wrapped line around it: the rows of
+// logical, which holds line, are matched as one text so a match may cross a
+// wrap.
+func (cache *rowCache) rowWithLogical(line term.Row, cols, cursor int, covered cellSpan, pal *palette, inactive bool, logical []term.Row) *rowEntry {
 	epoch := uint32(pal.epoch) << 3
 	if pal.dark {
 		epoch |= 1
 	}
 	if inactive {
 		epoch |= 2
+	}
+	if pal.hideApplicationBackground {
+		epoch |= 4
 	}
 	entry := cache.entries[line.ID]
 	if entry == nil {
@@ -156,13 +172,13 @@ func (cache *rowCache) rowWithLogical(line term.Row, cols, cursor int, covered c
 	entry.used = cache.generation
 	var group *logicalHighlight
 	var logicalID, logicalVersion uint64
-	if len(logical) > 1 && !suppressed {
+	if len(logical) > 1 {
 		group = cache.logicalLine(logical, cols, epoch, pal.highlight)
 		logicalID, logicalVersion = logical[0].ID, group.serial
 	}
-	if entry.version != line.Version || entry.logicalID != logicalID || entry.logicalVersion != logicalVersion || entry.suppressed != suppressed || entry.cursor != cursor || entry.covered != covered || entry.epoch != epoch {
-		cache.build(entry, line, cols, cursor, covered, pal, inactive, group, suppressed)
-		entry.version, entry.logicalID, entry.logicalVersion, entry.suppressed, entry.cursor, entry.covered, entry.epoch, entry.cols = line.Version, logicalID, logicalVersion, suppressed, cursor, covered, epoch, cols
+	if entry.version != line.Version || entry.logicalID != logicalID || entry.logicalVersion != logicalVersion || entry.cursor != cursor || entry.covered != covered || entry.epoch != epoch || entry.ligaturesOff != cache.ligaturesOff {
+		cache.build(entry, line, cols, cursor, covered, pal, inactive, group)
+		entry.version, entry.logicalID, entry.logicalVersion, entry.cursor, entry.covered, entry.epoch, entry.ligaturesOff, entry.cols = line.Version, logicalID, logicalVersion, cursor, covered, epoch, cache.ligaturesOff, cols
 	} else if entry.cols != cols {
 		rebuild := entry.usedCols > min(entry.cols, cols) || pal.highlight.PaddingSensitive()
 		if !rebuild && cols > entry.cols {
@@ -177,12 +193,71 @@ func (cache *rowCache) rowWithLogical(line term.Row, cols, cursor int, covered c
 			}
 		}
 		if rebuild {
-			cache.build(entry, line, cols, cursor, covered, pal, inactive, group, suppressed)
+			cache.build(entry, line, cols, cursor, covered, pal, inactive, group)
 			entry.logicalVersion = logicalVersion
 		}
 		entry.cols = cols
 	}
 	return entry
+}
+
+// predictedRow prepares a copy of line with predicted text overlaid starting at
+// startCol, using the same run, ligature and column layout as a confirmed row
+// so replacing the guess with the server's echo moves no glyph and changes no
+// rasterizer. Neither line nor cache.entries is mutated.
+func (cache *rowCache) predictedRow(line term.Row, cols, cursor int, covered cellSpan, pal *palette, inactive bool, startCol int, text string) *rowEntry {
+	endCol := startCol
+	for _, r := range text {
+		w := term.Width(r)
+		if w <= 0 || endCol+w > cols {
+			break
+		}
+		endCol += w
+	}
+	baseLen := min(len(line.Cells), cols)
+	cellCount := max(baseLen, endCol)
+	if cap(cache.predCells) < cellCount {
+		cache.predCells = make([]term.Cell, cellCount)
+	}
+	cells := cache.predCells[:cellCount]
+	copy(cells, line.Cells[:baseLen])
+	clear(cells[baseLen:])
+	// Clear any wide character split across an overlay boundary.
+	if startCol > 0 && startCol < cellCount && cells[startCol].Attr&term.WideTail != 0 {
+		cells[startCol-1] = term.Cell{}
+	}
+	if endCol < cellCount && cells[endCol].Attr&term.WideTail != 0 {
+		cells[endCol] = term.Cell{}
+	}
+	col := startCol
+	for _, r := range text {
+		w := term.Width(r)
+		if w <= 0 || col+w > cols {
+			break
+		}
+		if w == 2 {
+			cells[col] = term.Cell{R: r, Attr: term.WideHead}
+			cells[col+1] = term.Cell{Attr: term.WideTail}
+		} else {
+			cells[col] = term.Cell{R: r}
+		}
+		col += w
+	}
+	marks := line.Marks
+	if len(marks) > 0 {
+		cache.predMarks = cache.predMarks[:0]
+		for _, mark := range marks {
+			if int(mark.Col) < startCol || int(mark.Col) >= col {
+				cache.predMarks = append(cache.predMarks, mark)
+			}
+		}
+		marks = cache.predMarks
+	}
+	overlaid := line
+	overlaid.Cells = cells
+	overlaid.Marks = marks
+	cache.build(&cache.predEntry, overlaid, cols, cursor, covered, pal, inactive, nil)
+	return &cache.predEntry
 }
 
 // cellStyle is what a cell looks like once its colors and attributes are
@@ -212,13 +287,15 @@ func resolveCell(cell term.Cell, pal *palette, inactive bool) cellStyle {
 		fg = brighten(fg)
 	}
 	style := cellStyle{fg: pal.termColor(fg, pal.termFG)}
-	if cell.BG != 0 {
-		style.bg, style.hasBG = pal.termColor(cell.BG, pal.terminal), true
-	}
 	if cell.Attr&term.Inverse != 0 {
 		inkSource := pal.termColor(cell.BG, pal.terminal) // the background becomes the ink
 		style.bg, style.hasBG = pal.termColor(cell.FG, pal.termFG), true
 		style.fg = inkSource
+	} else if cell.BG != 0 {
+		bg := pal.termColor(cell.BG, pal.terminal)
+		if !pal.hideApplicationBackground || !shouldHideApplicationBG(bg, style.fg, pal) {
+			style.bg, style.hasBG = bg, true
+		}
 	}
 	if cell.Attr&term.Dim != 0 {
 		style.fg.Alpha *= 0.6
@@ -233,6 +310,33 @@ func resolveCell(cell term.Cell, pal *palette, inactive bool) cellStyle {
 	style.underline = cell.Attr&term.Underline != 0
 	style.strike = cell.Attr&term.Strike != 0
 	return style
+}
+
+// shouldHideApplicationBG reports whether an explicit cell background is a
+// surface/canvas fill that matches the terminal's ground polarity and can be
+// hidden to reveal the background image. Bright, chromatic, or
+// contrast-essential fills—such as TUI selection bars and headers in k9s or
+// htop—are preserved so selections remain visible and foreground text stays
+// readable.
+func shouldHideApplicationBG(bg, fg gfx.Color, pal *palette) bool {
+	bgLum := 0.2126*bg.Red + 0.7152*bg.Green + 0.0722*bg.Blue
+	bgChroma := max(bg.Red, bg.Green, bg.Blue) - min(bg.Red, bg.Green, bg.Blue)
+	if bgChroma > 0.30 {
+		return false
+	}
+	if pal.dark {
+		if bgLum > 0.26 {
+			return false
+		}
+	} else if bgLum < 0.74 {
+		return false
+	}
+	fgRGB := rgb8(fg)
+	groundContrast := contrastRatio(fgRGB, rgb8(pal.terminal))
+	if groundContrast < 3.0 && contrastRatio(fgRGB, rgb8(bg)) > groundContrast {
+		return false
+	}
+	return true
 }
 
 // termColor resolves a terminal color; fallback stands in for the default.
@@ -254,7 +358,7 @@ func (pal *palette) termColor(color term.Color, fallback gfx.Color) gfx.Color {
 // costs nothing. Every non-ASCII character is a run of its own, placed at its
 // cell by the renderer, so a wide or fallback-font glyph can never push the
 // text after it off its column.
-func (cache *rowCache) build(entry *rowEntry, line term.Row, cols, cursor int, covered cellSpan, pal *palette, inactive bool, group *logicalHighlight, suppressed bool) {
+func (cache *rowCache) build(entry *rowEntry, line term.Row, cols, cursor int, covered cellSpan, pal *palette, inactive bool, group *logicalHighlight) {
 	cache.builds++
 	entry.runs = entry.runs[:0]
 	entry.spans = entry.spans[:0]
@@ -274,7 +378,7 @@ func (cache *rowCache) build(entry *rowEntry, line term.Row, cols, cursor int, c
 		if index, ok := group.positions[line.ID]; ok && len(group.cells) >= (index+1)*cols {
 			cellSlots = group.cells[index*cols : index*cols+count]
 		}
-	} else if !suppressed {
+	} else {
 		cellSlots = cache.markCells(line, count, pal.highlight)
 	}
 
@@ -430,7 +534,7 @@ func (cache *rowCache) build(entry *rowEntry, line term.Row, cols, cursor int, c
 	for index := range entry.runs {
 		run := &entry.runs[index]
 		end := offset + int(run.Bytes)
-		run.Ligatures = run.Cells >= 2 && asciiOnly(entry.text[offset:end])
+		run.Ligatures = !cache.ligaturesOff && run.Cells >= 2 && asciiOnly(entry.text[offset:end])
 		offset = end
 	}
 }
@@ -613,10 +717,6 @@ func (cache *rowCache) markLogicalCells(group *logicalHighlight, logical []term.
 					}
 				}
 				markIndex++
-			}
-			if len(text) > maxLogicalHighlightCells*4 {
-				cache.hlLogicalText, cache.hlOwnerRow, cache.hlOwnerCol = text, ownerRow, ownerCol
-				return
 			}
 		}
 	}

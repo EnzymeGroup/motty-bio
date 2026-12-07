@@ -3,14 +3,16 @@
 package workbench
 
 import (
+	"errors"
 	"fmt"
 	"math"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/vivaui/viva/app"
 	"github.com/vivaui/viva/gfx"
 	"github.com/vivaui/viva/headless"
-	layoutcore "motty/internal/workspace"
 )
 
 func TestSFTPPanelBackgroundMenuOpensNewFolder(t *testing.T) {
@@ -66,6 +68,79 @@ func TestSFTPPanelBackgroundMenuOpensNewFolder(t *testing.T) {
 	}
 }
 
+// The docked panel shows one side at a time, so its title row carries the entry
+// that opens the manager with both sides, on the directories the panel is
+// already on. A computer's own files have no server to browse, so that entry is
+// not offered there.
+func TestSFTPPanelTitleOffersTheFileManager(t *testing.T) {
+	t.Run("server", func(t *testing.T) {
+		state, session, _, _ := openTestSFTP(t)
+		files, worker := session.files, session.files.worker
+		state.sftpOpenMode = sftpOpenTab
+		preview, err := headless.Open(app.Config{
+			Title: "File panel manager entry", Width: 1400, Height: 900, Tree: Tree(),
+			Paint: state.Paint, OnPointer: state.Pointer, OnResize: state.Resize,
+		}, nil, headless.Options{Scale: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer preview.Close()
+		if err := preview.Rest(); err != nil {
+			t.Fatal(err)
+		}
+		snapshot := preview.Snapshot()
+		if dir := os.Getenv("MOTTY_SFTP_SCREENSHOT_DIR"); dir != "" {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := preview.Screenshot(filepath.Join(dir, "panel-file-manager-entry.png")); err != nil && !errors.Is(err, headless.ErrNoRenderer) {
+				t.Fatal(err)
+			}
+		}
+		entry, ok := findSnapshotHit(snapshot, contextID(hitSFTPDetachPanel))
+		closeButton, _ := findSnapshotHit(snapshot, contextID(hitSFTPClose))
+		if !ok || entry.Disabled {
+			t.Fatal("the panel title has no enabled file-manager entry")
+		}
+		if entry.Label != state.messages.SFTPWindow.Open {
+			t.Fatalf("the entry is named %q, want %q", entry.Label, state.messages.SFTPWindow.Open)
+		}
+		if entry.Bounds.Y != closeButton.Bounds.Y || entry.Bounds.X+entry.Bounds.Width > closeButton.Bounds.X {
+			t.Fatalf("file-manager entry is not on the title row, left of Close: entry=%+v close=%+v", entry.Bounds, closeButton.Bounds)
+		}
+		if err := preview.Click(entry.Bounds.X+entry.Bounds.Width/2, entry.Bounds.Y+entry.Bounds.Height/2); err != nil {
+			t.Fatal(err)
+		}
+		w := state.activeSFTPWindow()
+		if len(state.sftpTabs) != 1 || w == nil || state.activeSection != sectionSFTP {
+			t.Fatalf("the entry did not open the manager as a tab: tabs=%d, section=%v", len(state.sftpTabs), state.activeSection)
+		}
+		if state.sftpWindows[session.ID] != w || w.session.ID != session.ID {
+			t.Fatalf("the manager is not the panel's session: %v", w)
+		}
+		waitSFTPTab(t, state, w, func() bool { return !w.view.busy && len(w.view.rows) == 2 })
+		if w.view.path != files.path {
+			t.Fatalf("the manager opened at %q, not where the panel was (%q)", w.view.path, files.path)
+		}
+		if session.files != files || files.worker != worker {
+			t.Fatal("opening the manager took the panel's view or its connection")
+		}
+	})
+	t.Run("local", func(t *testing.T) {
+		dir := localFixture(t)
+		t.Setenv("HOME", dir)
+		t.Setenv("USERPROFILE", dir)
+		state, _ := openLocal(t)
+		state.Wake()
+		state.Click(hitSFTPOpen)
+		var canvas gfx.Canvas
+		state.Paint(&canvas, gfx.Size{Width: 1400, Height: 900})
+		if _, ok := hitByID(&canvas, contextID(hitSFTPDetachPanel)); ok {
+			t.Fatal("this computer's files offer a manager they have no server to fill")
+		}
+	})
+}
+
 func TestSFTPPanelDockingThroughNativeInputAtDisplayScales(t *testing.T) {
 	for _, scale := range []float64{1, 1.25, 1.5, 1.75, 2} {
 		t.Run(fmt.Sprint(scale), func(t *testing.T) {
@@ -80,31 +155,19 @@ func TestSFTPPanelDockingThroughNativeInputAtDisplayScales(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer preview.Close()
-			click := func(id gfx.ID) {
-				t.Helper()
-				hit, ok := findSnapshotHit(preview.Snapshot(), id)
-				if !ok {
-					t.Fatal("missing control", id)
-				}
-				if err := preview.Click(hit.Bounds.X+hit.Bounds.Width/2, hit.Bounds.Y+hit.Bounds.Height/2); err != nil {
-					t.Fatal(err)
-				}
+			state.flipPanelSide(sidePanelFiles)
+			if err := preview.Resize(1600, 900); err != nil {
+				t.Fatal(err)
 			}
-			move, ok := findSnapshotHit(preview.Snapshot(), contextID(hitSFTPPanelSide))
-			close, _ := findSnapshotHit(preview.Snapshot(), contextID(hitSFTPClose))
-			if !ok || move.Bounds.Y != close.Bounds.Y || move.Bounds.X+move.Bounds.Width > close.Bounds.X || move.Label != state.messages.Tools.FilesMoveRight {
-				t.Fatal("move action must be beside Close on its left and name its destination")
-			}
-			click(contextID(hitSFTPPanelSide))
-			context, _ := state.deck.Context(state.deck.ActiveWorkspace())
 			panel, terminal, assistant := state.contextRect, state.workspacePixelBounds(gfx.Size{Width: 1600, Height: 900}), state.ai.panel.rect
-			if context.Side != layoutcore.ContextRight || panel.X <= 0 || terminal.X != 0 ||
+			if state.panelOnLeft(sidePanelFiles) || panel.X <= 0 || terminal.X != 0 ||
 				terminal.X+terminal.Width > panel.X || panel.X+panel.Width > assistant.X || assistant.Width == 0 {
 				t.Fatalf("right panel overlaps terminal/AI: terminal=%+v files=%+v AI=%+v", terminal, panel, assistant)
 			}
-			if session.files != files || files.worker != worker || files.path != "/home/test" || state.sftpPanelSide != layoutcore.ContextLeft {
-				t.Fatal("moving changed files, connection or the configured default")
+			if session.files != files || files.worker != worker || files.path != "/home/test" {
+				t.Fatal("moving changed files or the connection")
 			}
+
 			divider, ok := findSnapshotHit(preview.Snapshot(), hitContextDivider)
 			if !ok {
 				t.Fatal("missing right-side divider")
@@ -120,7 +183,7 @@ func TestSFTPPanelDockingThroughNativeInputAtDisplayScales(t *testing.T) {
 			if err := preview.Release(x, y); err != nil {
 				t.Fatal(err)
 			}
-			context, _ = state.deck.Context(state.deck.ActiveWorkspace())
+			context, _ := state.deck.Context(state.deck.ActiveWorkspace())
 			if math.Abs(float64(context.Width-400)) > 1 {
 				t.Fatalf("right divider reversed or resized against AI: %+v", context)
 			}
@@ -159,9 +222,12 @@ func TestSFTPPanelDockingThroughNativeInputAtDisplayScales(t *testing.T) {
 			if state.contextRect.X+state.contextRect.Width/2 <= 400 || state.workspacePixelBounds(gfx.Size{Width: 800, Height: 640}) != state.baseWorkspacePixelBounds(gfx.Size{Width: 800, Height: 640}) {
 				t.Fatal("right drawer reserved terminal width or appeared on the left")
 			}
-			click(contextID(hitSFTPPanelSide))
+			state.flipPanelSide(sidePanelFiles)
+			if err := preview.Resize(800, 640); err != nil {
+				t.Fatal(err)
+			}
 			context, _ = state.deck.Context(state.deck.ActiveWorkspace())
-			if state.contextRect.X+state.contextRect.Width/2 >= 400 || context.Side != layoutcore.ContextLeft || session.files != files || files.worker != worker {
+			if state.contextRect.X+state.contextRect.Width/2 >= 400 || !state.panelOnLeft(sidePanelFiles) || session.files != files || files.worker != worker {
 				t.Fatalf("moving the narrow drawer reset its contents or stayed on the right: panel=%+v context=%+v sameView=%v sameWorker=%v", state.contextRect, context, session.files == files, files.worker == worker)
 			}
 		})

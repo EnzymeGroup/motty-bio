@@ -19,7 +19,9 @@ reverse sync. An ordinary POSIX shell, including an **Interactive session only**
 connection, can also receive this explicit action at a recognized empty shell
 prompt. The prompt must stay unchanged during the directory read. This fallback
 does not enable automatic reverse sync. A skipped or canceled request is never
-retried automatically.
+retried automatically. If the displayed folder has since been deleted, the panel
+stays on the server and reports that the folder no longer exists; it neither
+sends `cd` nor falls back to local files.
 
 Reverse sync requires a fresh successful directory read and an untouched,
 ready shell prompt belonging to the same session, with command-start reporting
@@ -86,12 +88,12 @@ Restored local tabs always start when Motty reopens, whatever **Settings >
 Connection > On restore** says: starting a local shell connects to nothing, so
 that setting only governs remote tabs. The choice below is where they start.
 
-- **Last folder** is the default. Reopening Motty starts each restored local tab
-  in the folder it was last in. A new local
-  terminal starts in the folder of the local tab in front, or else in the last
-  folder any local shell reported; that folder outlives the tab and the app.
-- **Home folder** starts every local tab at home: restored local tabs forget
-  their folder.
+- **Home folder** is the default. Every new or restored local tab starts at
+  home: restored local tabs forget their folder.
+- **Last folder** reopens each restored local tab in the folder it was last in.
+  A new local terminal starts in the folder of the local tab in front, or else
+  in the last folder any local shell reported; that folder outlives the tab and
+  the app.
 
 A split always starts in its pane's folder, whichever is chosen. The choice and
 the last folder stay on this device rather than in synced settings.

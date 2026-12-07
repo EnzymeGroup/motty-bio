@@ -47,8 +47,10 @@ type dialogField struct {
 type dialogFieldSpec struct {
 	ID                                     gfx.ID
 	Label, Description, Placeholder, Error string
-	Secret, Invalid, Disabled              bool
+	Secret, Invalid, Disabled, Multiline   bool
 	Height                                 float32
+	Trailing                               func()
+	Anchor                                 *gfx.Rect
 }
 
 // declare declares the field over editor, the one the application reads, and
@@ -63,18 +65,46 @@ func (f *dialogField) declare(c ui.C, state *State, editor *text.Editor, spec di
 	f.input.Disabled = spec.Disabled
 	f.row.For, f.row.Description, f.row.Error = spec.ID, spec.Description, spec.Error
 	f.row.Invalid = spec.Invalid || spec.Error != ""
+	if spec.Multiline {
+		theme := c.Theme()
+		metrics := theme.Metrics
+		ui.Column(c).FillWidth().Height(spec.Height).Shrink(0).PadSides(0, 0, dialogRowGap, 0).Gap(metrics.GapItem / 2).Children(func() {
+			ui.Text(c, spec.Label).FontSize(metrics.FontSizeM).Weight(gfx.WeightMedium).Color(theme.Foreground).LineHeight(metrics.FontSizeM + 4).Ellipsis().LabelFor(spec.ID)
+			f.box = ui.TextArea(c, &f.input, spec.Label, spec.Placeholder, ui.WithID(spec.ID)).FillWidth().Grow(1)
+		})
+		return
+	}
 	ui.FormField(c, &f.row, spec.Label).FillWidth().Height(spec.Height).Children(func() {
-		box := ui.TextFieldID(c, spec.ID, &f.input, spec.Label, spec.Placeholder)
-		f.box = box
-		if spec.Secret {
-			icon, name := lucideIcons[iconEye], state.messages.ShowSecret
-			if f.shown {
-				icon, name = lucideIcons[iconEyeOff], state.messages.HideSecret
+		declareField := func(grow bool) {
+			box := ui.TextField(c, &f.input, spec.Label, spec.Placeholder, ui.WithID(spec.ID))
+			if grow {
+				box = box.Grow(1)
 			}
-			box.Action(icon, name)
-			if box.ActionClicked() {
-				f.shown = !f.shown
+			f.box = box
+			if spec.Secret {
+				icon, name := lucideIcons[iconEye], state.messages.ShowSecret
+				if f.shown {
+					icon, name = lucideIcons[iconEyeOff], state.messages.HideSecret
+				}
+				box.Action(icon, name)
+				if box.ActionClicked() {
+					f.shown = !f.shown
+				}
 			}
+		}
+		if spec.Trailing == nil {
+			declareField(false)
+			return
+		}
+		ctrlH := c.Theme().Metrics.ControlHeight
+		controlRow := ui.Row(c).FillWidth().Height(ctrlH).Gap(6).Items(ui.Center).Children(func() {
+			declareField(true)
+			spec.Trailing()
+		})
+		if spec.Anchor != nil {
+			controlRow.DrawOver(func(d *ui.DrawContext) {
+				*spec.Anchor = d.Rect
+			})
 		}
 	})
 }
@@ -166,16 +196,57 @@ type dialogArea struct {
 	bound bool
 }
 
-// declare declares the area, height tall in all: the title over the rows.
-func (a *dialogArea) declare(c ui.C, id gfx.ID, editor *text.Editor, label, placeholder string, height float32) {
+// secretWords names the button that shows a secret area's text and hides it
+// again. The words say which secret it is, as "Show private key" does: each
+// field knows what it holds. Zero words are an area whose text always shows.
+type secretWords struct {
+	show, hide string
+}
+
+// declare declares the area, height tall in all: the title over the rows. A
+// secret one shows its text as bullets until its reveal button is pressed
+// (secretReveal, as for a single-line field's), and the button stands at the end
+// of the title, over the rows it shows.
+func (a *dialogArea) declare(c ui.C, state *State, id gfx.ID, editor *text.Editor, label, placeholder string, height float32, secret secretWords) {
 	if !a.bound {
 		a.input.Bind(editor)
 		a.bound = true
 	}
+	button := gfx.ID{}
+	if secret.show != "" {
+		button = revealButton(id)
+	}
+	revealed := false
+	if !button.IsZero() {
+		if index := state.reveal.index(button); index >= 0 {
+			state.reveal.shown[index].seen = true
+			revealed = true
+		}
+		if state.reveal.refocus == id {
+			// The button was pressed with the pointer: the keyboard goes back to where the user was.
+			state.reveal.refocus = gfx.ID{}
+			c.Canvas().RequestFocus(id)
+		}
+	}
+	a.input.Secure = secret.show != "" && !revealed
 	theme := c.Theme()
 	metrics := theme.Metrics
 	ui.Column(c).FillWidth().Height(height).Shrink(0).Gap(metrics.GapItem / 2).Children(func() {
-		ui.Text(c, label).FontSize(metrics.FontSizeM).Weight(gfx.WeightMedium).Color(theme.Foreground).LineHeight(metrics.FontSizeM + 4).Ellipsis().LabelFor(id)
-		ui.TextAreaID(c, id, &a.input, label, placeholder).FillWidth().Grow(1)
+		title := func() {
+			ui.Text(c, label).FontSize(metrics.FontSizeM).Weight(gfx.WeightMedium).Color(theme.Foreground).LineHeight(metrics.FontSizeM + 4).Ellipsis().LabelFor(id)
+		}
+		if button.IsZero() {
+			title()
+		} else {
+			icon, hint := uint8(iconEye), secret.show
+			if revealed {
+				icon, hint = iconEyeOff, secret.hide
+			}
+			ui.Row(c).Items(ui.Center).Children(func() {
+				ui.Column(c).Grow(1).Shrink(1).Children(title)
+				state.declareIconButton(c, button, icon, hint, false, iconButtonQuiet).Size(24, 24)
+			})
+		}
+		ui.TextArea(c, &a.input, label, placeholder, ui.WithID(id)).FillWidth().Grow(1)
 	})
 }

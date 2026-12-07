@@ -262,7 +262,8 @@ func TestAddingAHighlightRuleThroughTheDialogCompilesKeepsAndRestoresIt(t *testi
 	_, options := newWorld(t)
 	state := newTestState(t, options)
 	state.Click(hitSettings)
-	state.Click(hitSettingsHighlightAdd)
+	state.Click(hitSettingsHighlightManage)
+	state.Click(hitRuleManagerAdd)
 	if state.modal != modalHighlightRule {
 		t.Fatalf("modal = %d", state.modal)
 	}
@@ -294,9 +295,10 @@ func TestAddingAHighlightRuleThroughTheDialogCompilesKeepsAndRestoresIt(t *testi
 		t.Fatalf("the green chip did not choose its color: slot %v", state.highlighting.color)
 	}
 	state.Click(hitHighlightSubmit)
-	if state.modal != modalNone || len(state.highlighting.rules) != 1 {
+	if state.modal != modalRuleManager || len(customHighlights(state)) != 1 {
 		t.Fatalf("modal %d, rules %v", state.modal, state.highlighting.rules)
 	}
+	// A new rule goes above the presets, so it takes effect over them.
 	rule := state.highlighting.rules[0]
 	if rule.Pattern != "5\\d\\d" || !rule.Regex || rule.Color != highlight.Green {
 		t.Fatalf("rule = %+v", rule)
@@ -306,13 +308,14 @@ func TestAddingAHighlightRuleThroughTheDialogCompilesKeepsAndRestoresIt(t *testi
 	}
 
 	restarted := newTestState(t, options)
-	if len(restarted.highlighting.rules) != 1 || restarted.highlighting.rules[0] != rule {
+	if len(restarted.highlighting.rules) != len(state.highlighting.rules) || restarted.highlighting.rules[0] != rule {
 		t.Fatalf("restored rules = %+v", restarted.highlighting.rules)
 	}
 
-	state.Click(hitHighlightDeleteList.At(0))
+	state.Click(hitRuleManagerSelect.At(0))
+	state.Click(hitRuleManagerDelete)
 	state.Click(hitRuleDeleteConfirm)
-	if len(state.highlighting.rules) != 0 {
+	if len(customHighlights(state)) != 0 || len(state.highlighting.rules) != len(highlight.Presets()) {
 		t.Fatalf("rules after delete = %v", state.highlighting.rules)
 	}
 }
@@ -335,16 +338,16 @@ func TestAHighlightRuleThatCannotWorkIsRefusedWithAReason(t *testing.T) {
 		}
 		state.Click(hitHighlightCancel)
 	}
-	if len(state.highlighting.rules) != 0 {
+	if len(customHighlights(state)) != 0 {
 		t.Fatalf("rules = %v", state.highlighting.rules)
 	}
 }
 
-func TestTheBuiltInHighlightsCanBeTurnedOffAndStayOff(t *testing.T) {
+func TestKeywordHighlightingCanBeTurnedOffAndStaysOff(t *testing.T) {
 	_, options := newWorld(t)
 	state := newTestState(t, options)
 	if state.highlights.Empty() {
-		t.Fatal("the built-in rules are not on by default")
+		t.Fatal("the presets are not on by default")
 	}
 	state.Click(hitSettings)
 	state.Click(hitSettingsHighlightToggle)
@@ -376,8 +379,8 @@ func TestADamagedStateFileCannotInstallAnUnusableRuleOrSnippet(t *testing.T) {
 		t.Fatal(err)
 	}
 	state := newTestState(t, options)
-	if len(state.highlighting.rules) != 1 || state.highlighting.rules[0].Pattern != "ok" {
-		t.Errorf("rules = %+v", state.highlighting.rules)
+	if custom := customHighlights(state); len(custom) != 1 || custom[0].Pattern != "ok" {
+		t.Errorf("rules = %+v", custom)
 	}
 	if len(state.snippets.list) != 1 || state.snippets.list[0].Command != "[2Jls\n" {
 		t.Errorf("snippets = %+v: unsafe control characters must not survive into keystrokes", state.snippets.list)
@@ -395,19 +398,20 @@ func TestSnippetsAreAddedEditedSentAndKept(t *testing.T) {
 
 	state.Click(hitSnippets)
 	state.Click(hitSnippetAdd)
-	state.Click(hitSnippetSubmit)
-	if state.modal != modalSnippet || state.snippets.dialogError != state.messages.Tools.SnippetErrorName {
-		t.Fatalf("modal %d, error %q", state.modal, state.snippets.dialogError)
+	state.applyInlineSnippetEdits()
+	if !state.snippets.inline.draft || state.snippets.inline.error != state.messages.Tools.SnippetErrorName {
+		t.Fatalf("draft %v, error %q", state.snippets.inline.draft, state.snippets.inline.error)
 	}
-	typeInto(state, hitSnippetName, "Restart nginx")
-	state.Click(hitSnippetSubmit)
-	if state.snippets.dialogError != state.messages.Tools.SnippetErrorCommand {
-		t.Fatalf("error = %q", state.snippets.dialogError)
+	typeInto(state, hitSnippetInlineName, "Restart nginx")
+	state.applyInlineSnippetEdits()
+	if state.snippets.inline.error != state.messages.Tools.SnippetErrorCommand {
+		t.Fatalf("error = %q", state.snippets.inline.error)
 	}
-	typeInto(state, hitSnippetCommand, "systemctl restart nginx")
-	state.Click(hitSnippetSubmit)
-	if state.modal != modalNone || len(state.snippets.list) != 1 {
-		t.Fatalf("modal %d, snippets %+v", state.modal, state.snippets.list)
+	typeInto(state, hitSnippetInlineCommand, "systemctl restart nginx")
+	state.applyInlineSnippetEdits()
+	state.flushInlineSnippetSave()
+	if state.snippets.inline.draft || len(state.snippets.list) != 1 {
+		t.Fatalf("draft %v, snippets %+v", state.snippets.inline.draft, state.snippets.list)
 	}
 	if got := state.snippets.list[0]; got.Name != "Restart nginx" || got.Command != "systemctl restart nginx" || !got.Run {
 		t.Fatalf("snippet = %+v", got)
@@ -433,13 +437,11 @@ func TestSnippetsAreAddedEditedSentAndKept(t *testing.T) {
 		t.Fatalf("status = %q", state.status)
 	}
 
-	// Edited without Enter, it only types.
-	state.Click(hitSnippetEdit)
-	if state.modal != modalSnippet || state.snippets.name.String() != "Restart nginx" {
-		t.Fatalf("editing opened modal %d with name %q", state.modal, state.snippets.name.String())
+	// Edited inline without Enter, it only types.
+	if state.snippets.inline.name.String() != "Restart nginx" {
+		t.Fatalf("inline editor name = %q", state.snippets.inline.name.String())
 	}
-	state.Click(hitSnippetRun)
-	state.Click(hitSnippetSubmit)
+	state.Click(hitSnippetInlineRun)
 	state.Click(hitSnippetSendList.At(0))
 	if got := shell.typed(); got != "systemctl restart nginx\rsystemctl restart nginx" {
 		t.Fatalf("the shell heard %q", got)
@@ -500,9 +502,9 @@ func TestBroadcastTypesIntoEveryPaneOfTheTabUntilItIsTurnedOff(t *testing.T) {
 		t.Fatalf("before broadcast: first %q, second %q", first.typed(), second.typed())
 	}
 
-	state.Click(hitBroadcast)
-	if state.broadcast == 0 || !state.broadcasting(firstID) || !state.broadcasting(secondID) {
-		t.Fatalf("broadcast = %d", state.broadcast)
+	state.Click(hitBroadcastTab)
+	if !state.broadcastOn() || !state.broadcasting(firstID) || !state.broadcasting(secondID) {
+		t.Fatalf("broadcast = %v", state.broadcastTabs)
 	}
 	insertText(state, secondID, "ls")
 	if first.typed() != "ls" || second.typed() != "als" {
@@ -523,8 +525,8 @@ func TestBroadcastTypesIntoEveryPaneOfTheTabUntilItIsTurnedOff(t *testing.T) {
 		t.Fatalf("Enter did not reach the other pane: %q", second.typed())
 	}
 
-	state.Click(hitBroadcast)
-	if state.broadcast != 0 {
+	state.Click(hitBroadcastTab)
+	if state.broadcastOn() {
 		t.Fatal("broadcast stayed on")
 	}
 	before := first.typed()
@@ -538,13 +540,13 @@ func TestBroadcastNeedsAtLeastTwoPanes(t *testing.T) {
 	world, options := newSharingWorld(t)
 	state := newTestState(t, options)
 	world.connectFirst(t, state)
-	state.Click(hitBroadcast)
-	if state.broadcast != 0 || state.status != state.messages.Tools.StatusBroadcastNeedsSplit {
-		t.Fatalf("broadcast %d, status %q", state.broadcast, state.status)
+	state.Click(hitBroadcastTab)
+	if state.broadcastOn() || state.status != state.messages.Tools.StatusBroadcastNeedsSplit {
+		t.Fatalf("broadcast %v, status %q", state.broadcastTabs, state.status)
 	}
 	canvas, _ := paintedTexts(state)
-	if _, ok := hitByID(canvas, hitBroadcast); ok {
-		t.Fatal("a tab with one pane offers a broadcast button")
+	if hit, ok := hitByID(canvas, hitBroadcast); !ok || !hit.Disabled {
+		t.Fatalf("a lone tab without a split: broadcast button %+v, present=%v; want it there and disabled", hit, ok)
 	}
 }
 
@@ -555,7 +557,7 @@ func TestBroadcastStaysInItsTabAndNeverCarriesProtocolReplies(t *testing.T) {
 	firstSession, _ := state.sessionByIDPointer(state.activeSessionID)
 	state.Click(hitPaneSplitHorizontal)
 	secondID := state.activeSessionID
-	state.Click(hitBroadcast)
+	state.Click(hitBroadcastTab)
 
 	// Another tab, on a connection of its own.
 	state.shareConnections = shareConnectionsOff
@@ -625,8 +627,8 @@ func TestAHighlightRuleWithAnExplicitColorIsKeptAcrossRestarts(t *testing.T) {
 		t.Fatalf("saved highlights = %+v, %v; want #50fa7b", saved.Highlights, err)
 	}
 	restarted := newTestState(t, options)
-	if len(restarted.highlighting.rules) != 1 || restarted.highlighting.rules[0].Color != ink {
-		t.Fatalf("restored rules = %+v, want %v", restarted.highlighting.rules, ink)
+	if custom := customHighlights(restarted); len(custom) != 1 || custom[0].Color != ink {
+		t.Fatalf("restored rules = %+v, want %v", custom, ink)
 	}
 	marks := make([]highlight.Color, len(level))
 	if !restarted.highlights.Mark([]byte(level), marks) || marks[0] != ink {

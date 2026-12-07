@@ -71,6 +71,10 @@ type identityRecord struct {
 	// is locked and its public half is not readable.
 	PublicKey string
 	Encrypted bool
+	// UnlockedByPassphrase is set when only the saved passphrase names the key:
+	// its own bytes carry no public half until they are opened (an old
+	// encrypted PEM block or an encrypted PKCS#8 file).
+	UnlockedByPassphrase bool
 	// Certificate is true when the key signs in with an OpenSSH user
 	// certificate: kept with a stored key in the vault, or in the -cert.pub file
 	// beside an identity file.
@@ -85,7 +89,7 @@ type identityRecord struct {
 	cells       [5]string
 }
 
-func inspectIdentity(id uint32, path string, messages keyMessages) identityRecord {
+func inspectIdentity(id uint32, path string, messages keyMessages, secrets passwordReader) identityRecord {
 	absolute, err := filepath.Abs(filepath.Clean(path))
 	if err != nil {
 		absolute = filepath.Clean(path)
@@ -105,8 +109,51 @@ func inspectIdentity(id uint32, path string, messages keyMessages) identityRecor
 	record.Encrypted = info.Encrypted
 	record.SecurityKey = info.SecurityKey
 	record.Certificate = sshconn.CertificateBeside(absolute)
+	nameIdentity(&record, secrets)
 	record.refreshCells(messages)
 	return record
+}
+
+// loadIdentitySigner opens the private key an identity names with passphrase: a
+// file from disk, or a key from the vault, exactly as a connection reads it.
+// Callers own the passphrase bytes and can clear them as soon as this returns.
+func loadIdentitySigner(identity identityRecord, secrets passwordReader, passphrase []byte) (ssh.Signer, error) {
+	if !identity.Stored {
+		return keyidentity.Load(identity.Path, passphrase)
+	}
+	if secrets == nil {
+		return nil, vault.ErrUnavailable
+	}
+	data, err := readStoredKey(secrets, identity.Path)
+	if err != nil {
+		return nil, err
+	}
+	defer clear(data)
+	return keyidentity.Parse(data, passphrase)
+}
+
+// nameIdentity fills in the public half of a key whose own bytes cannot name it
+// until it is opened: an old encrypted PEM block or an encrypted PKCS#8 file.
+// The passphrase the vault keeps for the key opens it, so saving one gives the
+// key its fingerprint, its public text and a name a host can pin. A passphrase
+// that does not open the key leaves it unnamed; the connection asks for the
+// real one and can replace what it no longer opens.
+func nameIdentity(record *identityRecord, secrets passwordReader) {
+	if secrets == nil || record.Error != "" || record.Fingerprint != "" || !record.Encrypted || record.SecurityKey {
+		return
+	}
+	passphrase, found, err := secrets.Get(passphraseSecretName(record.Path))
+	if err != nil || !found || passphrase == "" {
+		return
+	}
+	secret := []byte(passphrase)
+	signer, err := loadIdentitySigner(*record, secrets, secret)
+	clear(secret)
+	if err != nil {
+		return
+	}
+	record.Algorithm, record.Fingerprint, record.PublicKey = keyidentity.DescribePublic(signer.PublicKey())
+	record.UnlockedByPassphrase = true
 }
 
 func (record *identityRecord) refreshCells(messages keyMessages) {
@@ -155,7 +202,7 @@ func keyMessagesIn(messages i18n.Messages) keyMessages {
 
 func (state *State) restoreIdentities(paths []string) {
 	clear(state.identities)
-	state.identities = append(state.identities[:0], decodeIdentities(paths, state.keyMessages())...)
+	state.identities = append(state.identities[:0], decodeIdentities(paths, state.keyMessages(), state.secrets.vault)...)
 	state.nextIdentityID = uint32(len(state.identities)) + 1
 	if len(state.identities) > 0 {
 		state.selectedIdentityID = state.identities[0].ID
@@ -178,8 +225,16 @@ func (state *State) clickKeys(id gfx.ID) {
 		state.openGenerateKeyForm()
 	case id == hitKeysCopyPublic:
 		state.copySelectedPublicKey()
+	case id == hitKeysCopyPrivate:
+		state.copySelectedPrivateKey()
+	case id == hitKeysMore:
+		state.keysMore = true
 	case id == hitKeysExport:
 		state.exportSelectedKey()
+	case id == hitKeysDeploy:
+		state.openHostKeyDeployment()
+	case id == hitKeysEdit:
+		state.editSelectedKey()
 	case id == hitKeysRemove:
 		state.removeSelectedIdentity()
 	case id == hitKeysPassphrase:
@@ -200,7 +255,7 @@ func (state *State) selectIdentity(id uint32) {
 
 func (state *State) importKeys() {
 	paths, err := state.options.OpenFiles(app.OpenFileOptions{
-		Title: state.messages.KeyImportTitle, AllowMultiple: true,
+		Title: state.messages.KeyImportTitle, AllowMultiple: true, ShowHiddenFiles: true,
 	})
 	if errors.Is(err, app.ErrCanceled) || err == nil && len(paths) == 0 {
 		state.status = state.messages.KeyImportCanceled
@@ -287,7 +342,7 @@ func (state *State) importKeyFiles(paths []string) {
 			continue // already listed
 		}
 		if info.SecurityKey {
-			record := inspectIdentity(state.nextIdentityID, absolute, state.keyMessages())
+			record := inspectIdentity(state.nextIdentityID, absolute, state.keyMessages(), state.secrets.vault)
 			state.identities = append(state.identities, record)
 			state.selectedIdentityID = record.ID
 			state.nextIdentityID++
@@ -348,7 +403,7 @@ func (state *State) chooseCertificate() {
 		return
 	}
 	m := state.messages
-	paths, err := state.options.OpenFiles(app.OpenFileOptions{Title: m.KeyCertificateTitle})
+	paths, err := state.options.OpenFiles(app.OpenFileOptions{Title: m.KeyCertificateTitle, ShowHiddenFiles: true})
 	if errors.Is(err, app.ErrCanceled) || err == nil && len(paths) == 0 {
 		return
 	}
@@ -426,25 +481,16 @@ func (state *State) openKeyPassphraseForm() {
 // connection reads it; a file is read from disk. Callers own the passphrase
 // bytes and can clear them as soon as this returns.
 func (state *State) keyPassphraseOpens(identity identityRecord, passphrase []byte) error {
-	if !identity.Stored {
-		_, err := keyidentity.Load(identity.Path, passphrase)
-		return err
-	}
-	if state.secrets.vault == nil {
-		return vault.ErrUnavailable
-	}
-	data, err := readStoredKey(state.secrets.vault, identity.Path)
-	if err != nil {
-		return err
-	}
-	defer clear(data)
-	_, err = keyidentity.Parse(data, passphrase)
+	_, err := loadIdentitySigner(identity, state.secrets.vault, passphrase)
 	return err
 }
 
 // keepKeyPassphrase saves, or with an empty passphrase forgets, the passphrase
 // of identity. A passphrase that does not open the key is refused: it would
 // only fail at the next connection, after the saved one is tried and forgotten.
+// Forgetting is refused while a host signs in with the key and the passphrase
+// is what names it: the host would otherwise be left pointing at a key that
+// cannot be found.
 func (state *State) keepKeyPassphrase(identity identityRecord, passphrase string) string {
 	m := state.messages
 	vaultFile := state.secrets.vault
@@ -457,6 +503,14 @@ func (state *State) keepKeyPassphrase(identity identityRecord, passphrase string
 		clear(secret)
 		if err != nil {
 			return m.KeyPassphraseWrong
+		}
+	} else if identity.UnlockedByPassphrase {
+		// A key that its own bytes name keeps its fingerprint after the saved
+		// passphrase is forgotten; this one would lose the name a host pins.
+		for _, host := range state.hosts {
+			if host.Auth == authPrivateKey && host.Identity == identity.Fingerprint {
+				return fmt.Sprintf(m.KeyInUseFmt, host.Label)
+			}
 		}
 	}
 	if vaultFile.NeedsConversion() {
@@ -477,12 +531,34 @@ func (state *State) keepKeyPassphrase(identity identityRecord, passphrase string
 	if err != nil {
 		return fmt.Sprintf(m.VaultSaveFailedFmt, state.vaultErrorText(err))
 	}
+	state.refreshIdentity(identity.ID)
 	if passphrase == "" {
 		state.status = fmt.Sprintf(m.KeyPassphraseRemovedFmt, identity.Name)
 	} else {
 		state.status = fmt.Sprintf(m.KeyPassphraseSavedFmt, identity.Name)
 	}
 	return ""
+}
+
+// refreshIdentity re-inspects the identity of id after what can name it changed:
+// the passphrase the vault keeps for it, or the key itself.
+func (state *State) refreshIdentity(id uint32) {
+	for index := range state.identities {
+		identity := state.identities[index]
+		if identity.ID != id {
+			continue
+		}
+		if identity.Stored {
+			key, err := readStoredKeyRecord(state.secrets.vault, identity.Path)
+			if err != nil {
+				return
+			}
+			state.identities[index] = inspectStoredIdentity(id, identity.Path, key, state.keyMessages(), state.secrets.vault)
+			return
+		}
+		state.identities[index] = inspectIdentity(id, identity.Path, state.keyMessages(), state.secrets.vault)
+		return
+	}
 }
 
 func (state *State) removeSelectedIdentity() {
@@ -580,6 +656,194 @@ func (state *State) pasteKey(name, text string) string {
 	})
 }
 
+// editSelectedKey opens the edit form of the selected key: only a key Motty
+// keeps itself is Motty's to rewrite. One that is a file is its owner's to edit,
+// and a security key's file is only a handle for the device.
+func (state *State) editSelectedKey() {
+	identity, ok := state.identityByID(state.selectedIdentityID)
+	if !ok || identity.Error != "" || !identity.Stored || identity.SecurityKey {
+		return
+	}
+	state.openEditKeyForm(identity)
+}
+
+// openEditKeyForm asks for the name and the text of a stored key, as they are
+// kept. The text is concealed until it is shown. What the form says warns of the
+// one thing its fields cannot: the hosts that sign in with this key take a
+// different private key along with them.
+func (state *State) openEditKeyForm(identity identityRecord) {
+	m := state.messages
+	vaultFile := state.secrets.vault
+	if vaultFile == nil {
+		state.showActionInfo(m.KeyEdit, m.VaultUnavailable)
+		return
+	}
+	if vaultFile.NeedsConversion() {
+		state.openVaultUnlock(nil, func() { state.openEditKeyForm(identity) })
+		return
+	}
+	key, err := readStoredKeyRecord(vaultFile, identity.Path)
+	if err != nil {
+		state.showFileReadFailure(m.KeyEdit, err, m.KeyEditReadFailed)
+		return
+	}
+	description := ""
+	if users := state.hostsUsingIdentity(identity.Fingerprint); len(users) > 0 {
+		description = fmt.Sprintf(m.KeyEditHostsFollowFmt, len(users))
+	}
+	form := state.openForm(formDialog{
+		title: m.KeyEdit, description: description, submit: m.KeyEditSubmit,
+		run: func(state *State, form *formDialog) string {
+			message := state.saveKeyEdit(identity, form.value(0), form.value(1))
+			if message == "" {
+				form.set(1, "") // the key does not stay in the form's memory
+			}
+			return message
+		},
+	},
+		formField{label: m.KeyNameLabel, placeholder: m.KeyNamePlaceholder},
+		formField{label: m.KeyTextLabel, placeholder: m.KeyTextPlaceholder, multiline: true, reveal: secretWords{show: m.KeyShow, hide: m.KeyHide}},
+	)
+	form.set(0, key.Name)
+	// The text opens at its first line, as a document does, where the caret is:
+	// a key is longer than its box, and its end is the part least worth seeing.
+	form.set(1, key.Key)
+	form.fields[1].editor.MoveTo(0, false)
+}
+
+// saveKeyEdit keeps name and text in place of the stored key identity: the same
+// row, reference and selection. Text that is the same key public half changes
+// nothing a host sees. Text that is another key takes the hosts pinning the old
+// one along, as a host's key file holds whatever its owner keeps in it: the host
+// names the entry, not the key, and each new key would otherwise leave those
+// hosts with no identity. A text whose public half stays locked behind its
+// passphrase cannot be known for the same key, so it is refused while hosts use
+// the old one. It returns what is wrong, "" when the key was saved.
+func (state *State) saveKeyEdit(identity identityRecord, name, text string) string {
+	m := state.messages
+	vaultFile := state.secrets.vault
+	if vaultFile == nil {
+		return m.VaultUnavailable
+	}
+	if vaultFile.NeedsConversion() {
+		state.openVaultUnlock(nil, func() {
+			if message := state.saveKeyEdit(identity, name, text); message != "" {
+				state.status = message
+			}
+		})
+		return ""
+	}
+	data, err := keyidentity.Normalize(text)
+	if err != nil {
+		return fmt.Sprintf(m.KeyInvalidTextFmt, err)
+	}
+	info, err := keyidentity.InspectData("", data)
+	if err != nil {
+		return fmt.Sprintf(m.KeyInvalidTextFmt, err)
+	}
+	stored, err := readStoredKeyRecord(vaultFile, identity.Path)
+	if err != nil {
+		return m.KeyEditReadFailed
+	}
+	if name = strings.TrimSpace(name); name == "" {
+		name = defaultKeyName(info)
+	}
+	users := state.hostsUsingIdentity(identity.Fingerprint)
+	another := info.Fingerprint != "" && identity.Fingerprint != "" && info.Fingerprint != identity.Fingerprint
+	switch {
+	case info.Fingerprint == "":
+		// Not a key whose public half can be read: it cannot take the hosts along.
+		if len(users) > 0 {
+			return m.KeyEditUnverified
+		}
+	case another:
+		for _, other := range state.identities {
+			if other.ID != identity.ID && other.Error == "" && other.Fingerprint == info.Fingerprint {
+				return fmt.Sprintf(m.KeyDuplicateFmt, other.Name)
+			}
+		}
+	}
+	// A certificate names the key it certifies, so it outlives an edit that keeps
+	// the key; until a locked text is opened at a connection, its match is checked there.
+	certificate := stored.Certificate
+	if another {
+		certificate = ""
+	}
+	changes := []vault.Change{{Name: identity.Path, Value: marshalStoredKey(storedKey{Name: name, Key: string(data), Certificate: certificate})}}
+	// A passphrase saved for the key is for the key as it was: one that no longer
+	// opens it, or an unencrypted key has no use for, is forgotten, so connecting
+	// asks instead of trying it.
+	if passphrase, found, err := vaultFile.Get(passphraseSecretName(identity.Path)); err != nil {
+		return fmt.Sprintf(m.VaultSaveFailedFmt, state.vaultErrorText(err))
+	} else if found && (!info.Encrypted || info.SecurityKey) {
+		changes = append(changes, vault.Change{Name: passphraseSecretName(identity.Path), Delete: true})
+	} else if found {
+		secret := []byte(passphrase)
+		_, err := keyidentity.Parse(data, secret)
+		clear(secret)
+		if err != nil {
+			changes = append(changes, vault.Change{Name: passphraseSecretName(identity.Path), Delete: true})
+		}
+	}
+	if err := vaultFile.Apply(changes); err != nil {
+		return fmt.Sprintf(m.VaultSaveFailedFmt, state.vaultErrorText(err))
+	}
+	key := storedKey{Name: name, Key: string(data), Certificate: certificate}
+	for index := range state.identities {
+		if state.identities[index].ID == identity.ID {
+			state.identities[index] = inspectStoredIdentity(identity.ID, identity.Path, key, state.keyMessages(), state.secrets.vault)
+			break
+		}
+	}
+	if another {
+		state.retargetHosts(users, info.Fingerprint)
+	}
+	state.refreshIdentityCount()
+	if another && len(users) > 0 {
+		state.status = fmt.Sprintf(m.KeyEditReplacedFmt, name, len(users))
+	} else {
+		state.status = fmt.Sprintf(m.KeyEditedFmt, name)
+	}
+	state.save()
+	return ""
+}
+
+// hostsUsingIdentity names the hosts that sign in with the key of a fingerprint.
+func (state *State) hostsUsingIdentity(fingerprint string) []uint32 {
+	if fingerprint == "" {
+		return nil
+	}
+	var users []uint32
+	for _, host := range state.hosts {
+		if host.Auth == authPrivateKey && host.Identity == fingerprint {
+			users = append(users, host.ID)
+		}
+	}
+	return users
+}
+
+// retargetHosts makes each of the hosts sign in with the key of fingerprint: what
+// the user asked for by keeping the key's entry and changing the key in it.
+func (state *State) retargetHosts(hosts []uint32, fingerprint string) bool {
+	changed := false
+	for _, id := range hosts {
+		for index := range state.hosts {
+			host := state.hosts[index]
+			if host.ID != id || host.Auth != authPrivateKey || host.Identity == fingerprint {
+				continue
+			}
+			updated := host
+			updated.Identity = fingerprint
+			state.replaceHost(index, host, updated)
+			changed = true
+		}
+	}
+	if changed {
+		state.hostDataChanged()
+	}
+	return changed
+}
+
 // openGenerateKeyForm asks for the name, and optionally the passphrase, of a new
 // key. The name is also the comment the public key carries, which is what
 // identifies it in a server's authorized_keys.
@@ -635,6 +899,32 @@ func (state *State) copySelectedPublicKey() {
 		return
 	}
 	state.status = fmt.Sprintf(state.messages.KeyPublicCopiedFmt, identity.Name)
+}
+
+// copySelectedPrivateKey puts the text of the selected key on the clipboard,
+// exactly as it is kept and as Export Key saves it: a passphrase-protected key
+// stays protected. A security key has no private key in its file to copy.
+func (state *State) copySelectedPrivateKey() {
+	identity, ok := state.identityByID(state.selectedIdentityID)
+	if !ok || identity.Error != "" || identity.SecurityKey {
+		return
+	}
+	m := state.messages
+	if vaultFile := state.secrets.vault; identity.Stored && vaultFile != nil && vaultFile.NeedsConversion() {
+		state.openVaultUnlock(nil, state.copySelectedPrivateKey)
+		return
+	}
+	data, err := state.identityKeyData(identity)
+	if err != nil {
+		state.showFileReadFailure(m.KeyCopyPrivate, err, m.KeyExportReadFailed)
+		return
+	}
+	defer clear(data)
+	if err := state.options.SetClipboardText(string(data)); err != nil {
+		state.status = fmt.Sprintf(m.StatusClipboardFailedFmt, err)
+		return
+	}
+	state.status = fmt.Sprintf(m.KeyPrivateCopiedFmt, identity.Name)
 }
 
 // exportSelectedKey saves the selected private key to a file the user chooses,

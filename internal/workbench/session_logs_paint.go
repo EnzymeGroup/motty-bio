@@ -42,6 +42,7 @@ var (
 	hitSessionLogsDelete         = tree.ID(sessionLogHits, "delete")
 	hitSessionLogsClearFavorite  = tree.ID(sessionLogHits, "clear-unfavorited")
 	hitSessionLogsClearAll       = tree.ID(sessionLogHits, "clear-all")
+	hitSessionLogsOpenRecording  = tree.ID(sessionLogHits, "open-recording")
 	hitSessionLogsClearFilters   = tree.ID(sessionLogHits, "clear-filters")
 	hitSessionLogsLoadMore       = tree.ID(sessionLogHits, "load-more")
 	hitSessionLogsRowFavorite    = tree.Sub(sessionLogHits, tree.Name("row-favorite"))
@@ -363,7 +364,7 @@ func (state *State) prepareSessionLogDetail() {
 	switch {
 	case detail.live:
 		detail.actionLabel = m.OpenSession
-	case record.Protocol == sessionlog.ProtocolLocal && record.TargetKind != sessionlog.TargetShared:
+	case record.Protocol == sessionlog.ProtocolLocal && record.TargetKind == sessionlog.TargetLocal:
 		detail.actionLabel = m.NewLocal
 	case detail.hasHost:
 		detail.actionLabel = m.Reopen
@@ -877,7 +878,7 @@ func (state *State) declareSessionLogsWorkspace(c ui.C) {
 				view.searchField.Bind(&view.search)
 				view.searchBound = true
 			}
-			ui.TextFieldID(c, hitSessionLogsSearch, &view.searchField, m.Search, m.SearchPlaceholder).
+			ui.TextField(c, &view.searchField, m.Search, m.SearchPlaceholder, ui.WithID(hitSessionLogsSearch)).
 				Icon(lucideIcons[iconSearch]).Size(searchWidth, toolbarHeight)
 			if !separateFilters {
 				ui.Spacer(c)
@@ -972,6 +973,8 @@ func (state *State) declareSessionLogMoreMenu(c ui.C, anchor ui.Box) {
 	}
 	m := &state.messages.SessionLogs
 	var rows menuRows
+	rows.add(components.ContextMenuItem{ID: hitSessionLogsOpenRecording, Label: state.messages.RecordingOpen, Icon: lucideIcons[iconFilm]})
+	rows.separate()
 	rows.add(components.ContextMenuItem{ID: hitSessionLogsClearFavorite, Label: m.ClearUnfavorited, Icon: lucideIcons[iconEraser], Disabled: !state.sessionLogsCanClear(), Variant: components.ContextMenuItemDestructive})
 	rows.add(components.ContextMenuItem{ID: hitSessionLogsClearAll, Label: m.ClearAll, Icon: lucideIcons[iconTrash], Disabled: !state.sessionLogsCanClear(), Variant: components.ContextMenuItemDestructive})
 	ui.Menu(c, anchor, &state.sessionLogs.view.moreMenu, func(menu *ui.MenuItems) {
@@ -1124,7 +1127,7 @@ func (state *State) declareSessionLogFilterTrigger(c ui.C, id gfx.ID, filter ses
 	chevron := width >= 96
 	trigger := ui.ButtonBase(c, label).Radius(radius.control).Border(1, border).
 		HitWith(id, label, gfx.HitOptions{Role: gfx.RoleButton, Hint: hint, Selected: active, Expanded: open, Expandable: true}).
-		Focus(ui.Look{}.Ring(1.5, pal.accent))
+		Focus(ui.Look{}.Ring(1.5, pal.focus))
 	if !open && !active {
 		trigger = trigger.Hover(ui.Look{}.Color(pal.text)).Pressed(ui.Look{}.Background(pal.surfaceHot))
 	}
@@ -1154,7 +1157,7 @@ func (state *State) declareSessionLogFavoriteFilter(c ui.C) ui.Box {
 	}
 	toggle := ui.ButtonBase(c, m.FilterFavorite).Radius(radius.control).Border(1, border).
 		HitWith(hitSessionLogsFavoriteFilter, m.FilterFavorite, gfx.HitOptions{Role: gfx.RoleButton, Hint: m.FilterFavorite, Selected: view.favoriteOnly}).
-		Focus(ui.Look{}.Ring(1.5, pal.accent)).
+		Focus(ui.Look{}.Ring(1.5, pal.focus)).
 		Hover(ui.Look{}.Color(pal.text)).
 		Pressed(ui.Look{}.Background(pal.surfaceHot))
 	toggle.Children(func() {

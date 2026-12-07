@@ -32,7 +32,7 @@ func TestWin32GitBashCompletionThroughConPTY(t *testing.T) {
 	state := newTestState(t, testOptions(t))
 	state.options.Invalidate = func() {}
 	state.localShell = bash
-	state.Click(hitLocalTerminal)
+	state.Click(hitHostsLocalTerminal)
 	session, ok := state.sessionByIDPointer(state.activeSessionID)
 	if !ok || session.term == nil || session.term.shell == nil {
 		t.Fatal("Git Bash did not start")
@@ -234,7 +234,7 @@ func TestWin32InputTypingAndCompletion(t *testing.T) {
 		t.Fatalf("ghost2 = %q, %v; want %q, true", ghost2, ghostOk2, "heckout main")
 	}
 
-	// Catalog static ghost without history
+	// The catalog never draws a ghost, with Win32Input on or not (#320)
 	h2 := ghostWorld(t) // empty history
 	catalog, err := completion.Builtin()
 	if err != nil {
@@ -255,8 +255,8 @@ func TestWin32InputTypingAndCompletion(t *testing.T) {
 		h2.state.Wake()
 	}
 	ghostStatic, okStatic := h2.ghost()
-	if !okStatic || ghostStatic != "s" {
-		t.Fatalf("staticGhost with Win32Input on = %q, %v; want %q, true", ghostStatic, okStatic, "s")
+	if okStatic {
+		t.Fatalf("catalog ghost with Win32Input on = %q; want none", ghostStatic)
 	}
 }
 
@@ -290,5 +290,26 @@ func TestWin32InputUnintegratedShellAutoListOpens(t *testing.T) {
 	}
 	if got := strings.Join(listTexts(w), ","); !strings.Contains(got, "stage") {
 		t.Fatalf("list = %q, want git stage", got)
+	}
+}
+
+// Caps Lock is a lock key, not typing: a local shell gets the characters it
+// types, so the terminal must not encode the key as a win32 input record and
+// toggle a pseudo console state of its own. The remote desktop, which has no
+// local keyboard state, is where the key is forwarded instead.
+func TestCapsLockIsNotTypedIntoTheShell(t *testing.T) {
+	state, _, _, shell := liveSession(t)
+	shell.say("\x1b[?9001h")
+	state.Wake()
+	if !state.sessions[0].term.screen.Modes().Win32Input {
+		t.Fatal("win32 input mode was not set")
+	}
+	shell.input = nil
+	press := gfx.KeyEvent{Key: gfx.KeyCapsLock, Win32: gfx.Win32Key{VirtualKey: 0x14, ScanCode: 0x3a}}
+	key(state, 0, press)
+	press.Release = true
+	key(state, 0, press)
+	if got := string(shell.input); got != "" {
+		t.Fatalf("the shell got %q for Caps Lock", got)
 	}
 }

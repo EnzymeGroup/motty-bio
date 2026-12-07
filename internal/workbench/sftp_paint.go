@@ -2,16 +2,21 @@ package workbench
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"path"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/vivaui/viva/components"
 	"github.com/vivaui/viva/gfx"
+	"github.com/vivaui/viva/text"
 	"github.com/vivaui/viva/ui"
 	"motty/internal/sftpclient"
+	"motty/internal/sshconn"
 )
 
 // The file panel is a column a few hundred pixels wide (a side panel or a
@@ -57,18 +62,12 @@ type sftpPanelScratch struct {
 	headerButtonCount int
 
 	header, crumbs, listHeader, listSlot, moreButton ui.Box
-	// How the List's rows were declared this paint: the column widths and the
-	// width of a row, which the header shares.
-	sizeWidth, modifiedWidth float32
-	rowWidth                 float32
-	// columnArea is where the header's columns lie, and columnWidths the three
-	// widths painted there. The divider geometry the pointer reads and the
-	// rectangles painted over the header are kept here so a repaint reuses them.
-	columnArea     gfx.Rect
-	columnWidths   [3]float32
-	columnColumns  [3]gfx.Rect
-	columnDividers [2]gfx.Rect
-	columnHits     [2]gfx.Rect
+	// How the List's rows were declared this paint: the column widths, the
+	// visible width of a row and the horizontal scroll offset the header used.
+	rowWidth     float32
+	scrollX      float32
+	columnArea   gfx.Rect
+	columnWidths sftpColumnMetrics
 }
 
 // sftpEditorScratch is the room the editor page leaves for its text area and
@@ -85,7 +84,6 @@ type sftpEmptyScratch struct {
 	canConnect   bool
 	header       ui.Box
 	closeButton  ui.Box
-	sideButton   ui.Box
 	sessionTitle ui.Box
 	openButton   ui.Box
 }
@@ -113,7 +111,9 @@ func (state *State) paintSFTPPanelDetails(canvas *gfx.Canvas) {
 	canvas.Fill(gfx.Rect{X: headerBounds.X, Y: headerBounds.Y + headerBounds.Height - 1, Width: headerBounds.Width, Height: 1}, pal.line)
 	state.paintSFTPList(canvas, s, session, view)
 	state.paintSFTPPanelColumnDividers(canvas)
+	state.paintSFTPPanelColumnReorder(canvas)
 	view.places.anchors[sideIndex(local)] = s.crumbs.Rect()
+	state.paintSFTPPanelDrag(canvas, s, view)
 }
 
 // declareSFTPPanel declares the files panel into its page: a title line with
@@ -129,6 +129,8 @@ func (state *State) declareSFTPPanel(c ui.C) {
 	pal, messages := state.pal, state.messages
 	folder, local := view.active(), view.local
 	session := s.session
+	view.reconcileSFTPRename(c.Canvas(), state.modal != modalNone)
+	state.measureSFTPColumnText(c.Canvas())
 
 	// What the page shows decides its parts. The selection bar and the file
 	// actions are as tall as what they hold; the list takes what they leave.
@@ -150,6 +152,12 @@ func (state *State) declareSFTPPanel(c ui.C) {
 	}
 	status := view.status
 	statusColor := pal.muted
+	// A remote deletion runs beside the panel's other work. While nothing
+	// else holds the panel, the status line is the deletion's.
+	deleting := view.deletingRemote() && !view.busy && !(local && view.localBusy)
+	if deleting {
+		status = state.sftpDeleteStatus(view)
+	}
 	if view.errorText != "" {
 		status = view.errorText
 		statusColor = pal.danger
@@ -164,11 +172,13 @@ func (state *State) declareSFTPPanel(c ui.C) {
 		headerTools = append(headerTools, barTool{id: id, icon: glyph, hint: hint, disabled: disabled, style: toolStyle})
 	}
 	if local {
-		addHeader(hitSFTPNewDirectory, iconFolderPlus, messages.SFTPNewDirectory, view.localBusy)
+		addHeader(hitSFTPNewFile, iconSFTPNewFile, messages.SFTPNewFile, view.localBusy)
+		addHeader(hitSFTPNewDirectory, iconSFTPNewDirectory, messages.SFTPNewDirectory, view.localBusy)
 	} else {
-		addHeader(hitSFTPUpload, iconUpload, messages.SFTPUpload, view.busy)
-		addHeader(hitSFTPUploadDirectory, iconFolderUp, messages.SFTPUploadDirectory, view.busy)
-		addHeader(hitSFTPNewDirectory, iconFolderPlus, messages.SFTPNewDirectory, view.busy)
+		addHeader(hitSFTPUpload, iconSFTPUpload, messages.SFTPUpload, view.busy)
+		addHeader(hitSFTPUploadDirectory, iconSFTPUploadDirectory, messages.SFTPUploadDirectory, view.busy)
+		addHeader(hitSFTPNewFile, iconSFTPNewFile, messages.SFTPNewFile, view.busy)
+		addHeader(hitSFTPNewDirectory, iconSFTPNewDirectory, messages.SFTPNewDirectory, view.busy)
 		addHeader(hitSFTPNewLink, iconLink, messages.Tools.TipNewLink, view.busy)
 	}
 	if !view.localOnly {
@@ -183,18 +193,13 @@ func (state *State) declareSFTPPanel(c ui.C) {
 	if !local && !view.localOnly {
 		addHeader(hitSFTPLocateTerminal, iconTerminal, messages.Tools.FilesLocateTerminal, !state.canLocateSFTPTerminal(view))
 	}
-	moveIcon, moveHint := state.sftpPanelMoveAction()
 	headerTools = state.orderToolbarTools(toolbarSFTP, headerTools, false)
 	// Reserve More and the gaps on either side of the flexible spacer before
-	// fitting actions. The eye that reports hidden entries on screen keeps its
-	// slot too: it is their status affordance, not just another action.
+	// fitting actions. The hidden-files toggle keeps its slot too: a toggle
+	// stays where it was pressed, and its highlight is the state.
 	const gap = float32(4)
-	hidden := folder.showHidden
 	width := max(s.bounds.Width-2*sftpPad, 0)
-	capacity := max(int((width-sftpHeaderButton-gap)/(sftpHeaderButton+gap)), 0)
-	if hidden {
-		capacity = max(capacity-1, 0)
-	}
+	capacity := max(int((width-sftpHeaderButton-gap)/(sftpHeaderButton+gap))-1, 0)
 	visible := min(len(headerTools), capacity)
 	count := len(headerTools) - visible
 	for i := 0; i < count; i++ {
@@ -202,9 +207,11 @@ func (state *State) declareSFTPPanel(c ui.C) {
 	}
 	s.overflowTools = s.overflow[:count]
 	headerTools = headerTools[:visible]
-	if hidden {
-		headerTools = append(headerTools, barTool{id: hitSFTPHiddenToggle, icon: iconEye, hint: messages.Tools.FilesHideHidden, style: iconButtonActive})
+	hiddenStyle := iconButtonQuiet
+	if folder.showHidden {
+		hiddenStyle = iconButtonActive
 	}
+	headerTools = append(headerTools, barTool{id: hitSFTPHiddenToggle, icon: iconEye, hint: messages.Tools.FilesShowHidden, style: hiddenStyle})
 
 	// icon declares an icon button where it goes; it is painted after Draw.
 	icon := func(side float32, id gfx.ID, glyph uint8, hint string, disabled bool, style iconButtonStyle) {
@@ -225,7 +232,13 @@ func (state *State) declareSFTPPanel(c ui.C) {
 		s.header.Children(func() {
 			ui.Text(c, title).FontSize(metrics.FontSizeM).Weight(gfx.WeightSemibold).Color(pal.text).Ellipsis().Grow(1).Height(20).LineHeight(20).MarginSides(0, 8, 0, 0)
 			ui.Row(c).Gap(4).Shrink(0).Children(func() {
-				headerIcon(hitSFTPPanelSide, moveIcon, moveHint, false, iconButtonQuiet)
+				// The panel shows one side at a time; the manager shows both. A
+				// local panel has no server to browse, so it keeps the title row
+				// as it was, and a reconnecting session shows the control the
+				// way the terminal toolbar does: there, but waiting.
+				if session.hasServer() {
+					headerIcon(hitSFTPDetachPanel, iconSFTPTransfer, messages.SFTPWindow.Open, session.phase != sshconn.PhaseConnected || !state.sftpManagersAvailable(), iconButtonQuiet)
+				}
 				headerIcon(hitSFTPClose, iconClose, messages.TipSFTPClose, false, iconButtonQuiet)
 			})
 		})
@@ -249,7 +262,7 @@ func (state *State) declareSFTPPanel(c ui.C) {
 		// fit. The bookmark controls close the row on the right: the list of the
 		// folders kept, and a star for this one.
 		ui.Row(c).Height(sftpButton).Shrink(0).Gap(4).Items(ui.Center).MarginSides(6, 0, 0, 0).Children(func() {
-			icon(sftpButton, hitSFTPUp, iconArrowUp, messages.SFTPUp, !local && view.busy || folder.path == "/" || folder.path == "", iconButtonQuiet)
+			icon(sftpButton, hitSFTPUp, iconSFTPUp, messages.SFTPUp, !local && view.busy || folder.path == "/" || folder.path == "", iconButtonQuiet)
 			height := float32(24)
 			if state.sftpPathVisible(folder) {
 				height = sftpButton
@@ -262,7 +275,11 @@ func (state *State) declareSFTPPanel(c ui.C) {
 			// sit inside that room and the overspill is where the last crumb
 			// goes.
 			addressWidth := max(s.bounds.Width-3*sftpButton-6, 80)
-			s.crumbs = state.declareSFTPAddress(c, folder, hitSFTPPath, hitSFTPPathEdit, hitSFTPBreadcrumbList, addressWidth, !local && view.busy, messages.Tools.FilesPathPlaceholder).Height(height).Grow(1)
+			var panelDrag *sftpPanelDrag
+			if state.sftpPanelCanDrag(view, folder) {
+				panelDrag = state.ensureSFTPPanelDrag(view)
+			}
+			s.crumbs = state.declareSFTPAddressWithDrag(c, folder, hitSFTPPath, hitSFTPPathEdit, hitSFTPBreadcrumbList, addressWidth, !local && view.busy, messages.Tools.FilesPathPlaceholder, panelDrag).Height(height).Grow(1)
 			listID, starID, hint := hitSFTPBookmarkList, hitSFTPBookmarkToggle, messages.SFTPWindow.DirectoryFavorites
 			if local {
 				listID, starID, hint = hitSFTPLocalPlaces, hitSFTPLocalStar, messages.SFTPWindow.LocalPlaces
@@ -298,43 +315,48 @@ func (state *State) declareSFTPPanel(c ui.C) {
 		// column. The List takes what the header leaves.
 		searching, rows := folder.searching(), folder.shownRows()
 		width := max(s.bounds.Width-2*sftpPad, 0)
-		visible := 0
-		if folder.listHeight > 0 {
-			visible = int(folder.listHeight / sftpRowHeight)
-		}
-		scrolls := len(rows) > visible && visible > 0
-		rowWidth := width
+		scrolls := folder.listHeight > 0 && float32(len(rows))*sftpRowHeight > folder.listHeight
+		viewportRowWidth := width
 		if scrolls {
-			rowWidth = max(rowWidth-10, 0)
+			viewportRowWidth = max(viewportRowWidth-catalogBarGutter, 0)
 		}
-		s.rowWidth = rowWidth
-		resizable := state.sftpColumnResizeAvailable()
-		var columns sftpColumnMetrics
-		if resizable {
-			columnAreaWidth := max(rowWidth-16, 0)
-			columns = state.pendingSFTPColumnMetrics(view, folder, c.Canvas(), columnAreaWidth, 0)
-			s.sizeWidth, s.modifiedWidth = columns.size, columns.modified
-			s.columnWidths = [3]float32{columns.name, columns.size, columns.modified}
-		} else {
-			s.sizeWidth, s.modifiedWidth = sftpColumnWidths(rowWidth)
-		}
+		columnAreaWidth := max(viewportRowWidth-16, 0)
+		s.columnWidths = state.pendingSFTPColumnMetrics(view, folder, c.Canvas(), columnAreaWidth, 0)
+		contentRowWidth := viewportRowWidth
 		if !searching {
-			s.listHeader = ui.Row(c).Width(rowWidth).Height(sftpListHeaderHeight).Shrink(0).PadX(8).Items(ui.Center).Children(func() {
-				if resizable {
-					state.declareSFTPColumnHeader(c, folder, 0, state.messages.SFTPWindow.Name, columns.name, false)
-				} else {
-					state.declareSFTPColumnHeader(c, folder, 0, state.messages.SFTPWindow.Name, 0, true)
-				}
-				for _, entry := range state.sftpColumns.entries[1:] {
-					if !entry.Enabled {
-						continue
+			contentRowWidth = max(viewportRowWidth, state.sftpColumnTotalWidth(s.columnWidths, 0)+16)
+		}
+		overflowX := !searching && contentRowWidth > viewportRowWidth
+		if overflowX && !scrolls && folder.listHeight > catalogBarGutter && float32(len(rows))*sftpRowHeight > folder.listHeight-catalogBarGutter {
+			scrolls = true
+			viewportRowWidth = max(width-catalogBarGutter, 0)
+			columnAreaWidth = max(viewportRowWidth-16, 0)
+			s.columnWidths = state.pendingSFTPColumnMetrics(view, folder, c.Canvas(), columnAreaWidth, 0)
+			contentRowWidth = max(viewportRowWidth, state.sftpColumnTotalWidth(s.columnWidths, 0)+16)
+		}
+		s.rowWidth = viewportRowWidth
+		maxScrollX := float32(0)
+		if overflowX {
+			maxScrollX = contentRowWidth - viewportRowWidth
+		}
+		s.scrollX = snapSFTPScroll(min(max(folder.scrollX, 0), maxScrollX))
+		if !searching {
+			s.listHeader = ui.Row(c).Width(viewportRowWidth).Height(sftpListHeaderHeight).Shrink(0).Clip()
+			if state.sftpColumnReorderAvailable() {
+				drag := state.ensureSFTPPanelColumnDrag()
+				s.listHeader = s.listHeader.
+					HitWith(hitSFTPPanelColumnHeader, messages.Tools.FilesColumns, gfx.HitOptions{Role: gfx.RoleGroup, SkipFocus: true}).
+					HitOutset(24, 16, 24, 16).
+					DropTarget(&drag.state, drag.accept, drag.drop)
+			}
+			s.listHeader.Children(func() {
+				ui.Row(c).Width(contentRowWidth).Height(sftpListHeaderHeight).PadX(8).Items(ui.Center).Absolute().Top(0).Left(-s.scrollX).Children(func() {
+					for _, column := range state.sftpColumns.entries {
+						if column.Enabled {
+							state.declareSFTPColumnHeader(c, folder, int(column.Key), state.sftpColumnHeaderLabel(column.Key), s.columnWidths[column.Key])
+						}
 					}
-					label, columnWidth := state.messages.SFTPWindow.Size, s.sizeWidth
-					if entry.Key == sftpColumnModified {
-						label, columnWidth = state.messages.SFTPWindow.Modified, s.modifiedWidth
-					}
-					state.declareSFTPColumnHeader(c, folder, int(entry.Key), label, columnWidth, false)
-				}
+				})
 			})
 		}
 		folder.prepareSFTPList()
@@ -343,9 +365,16 @@ func (state *State) declareSFTPPanel(c ui.C) {
 			folder.list.ScrollTo(folder.listPendingFirst, ui.ListStart)
 			folder.listPendingFirst = -1
 		}
+		rightPad, bottomPad := float32(0), float32(0)
+		if scrolls {
+			rightPad = catalogBarGutter
+		}
+		if overflowX {
+			bottomPad = catalogBarGutter
+		}
 		s.listSlot = ui.List(c, &folder.list, len(rows), func(row ui.ListRow) {
-			state.declareSFTPListRow(row, folder, view, searching, s.sizeWidth, s.modifiedWidth, rowWidth, columns)
-		}).Grow(1).HitWith(hitSFTPListBackground, messages.SFTPFiles, gfx.HitOptions{Role: gfx.RoleGroup}).AlwaysScrollbars().
+			state.declareSFTPListRow(row, folder, view, searching, contentRowWidth, s.columnWidths)
+		}).Grow(1).Sideways().MinContentWidth(contentRowWidth).PadSides(0, rightPad, bottomPad, 0).HitWith(hitSFTPListBackground, messages.SFTPFiles, gfx.HitOptions{Role: gfx.RoleGroup}).AlwaysScrollbars().
 			ScrollbarLabels(messages.SFTPFiles, "")
 		folder.seedSFTPListCurrent()
 		if folder.list.Changed() {
@@ -358,16 +387,25 @@ func (state *State) declareSFTPPanel(c ui.C) {
 			ui.Column(c).Shrink(0).Children(func() {
 				ui.Divider(c).Background(pal.line)
 				ui.Row(c).Gap(2).Height(sftpButton).Shrink(0).MarginSides(5, 0, 0, 0).Children(func() {
-					if selectedCount == 0 {
-						return
-					}
 					opBusy := view.busy && !local || local && view.localBusy
-					add := func(id gfx.ID, glyph uint8, label string, danger bool) {
+					addIcon := func(id gfx.ID, glyph uint8, label string, disabled, danger bool) {
 						style := iconButtonQuiet
 						if danger {
 							style = iconButtonDanger
 						}
-						icon(sftpButton, id, glyph, label, opBusy, style)
+						icon(sftpButton, id, glyph, label, disabled, style)
+					}
+					add := func(id gfx.ID, glyph uint8, label string, danger bool) {
+						addIcon(id, glyph, label, opBusy, danger)
+					}
+					// The bar carries the row menu's common actions, so a new file, a
+					// paste or a file's properties never need a right-click.
+					pasteReady := state.sftpPasteReady(view)
+					if selectedCount == 0 {
+						// A folder's own actions are on the header above; the bar
+						// carries the one row action that needs no row chosen.
+						addIcon(hitSFTPPasteFiles, iconPaste, messages.SFTPWindow.PasteFiles, opBusy || !pasteReady, false)
+						return
 					}
 					if one {
 						add(hitSFTPOpenEntry, iconFolderOpen, messages.SFTPOpen, false)
@@ -375,30 +413,40 @@ func (state *State) declareSFTPPanel(c ui.C) {
 					if view.localOnly {
 						add(hitSFTPInsertPath, iconTerminal, messages.SFTPInsertPath, session.term == nil || session.term.shell == nil)
 					} else if local {
-						add(hitSFTPSend, iconUpload, messages.Tools.SendToServer, false)
+						add(hitSFTPSend, iconSFTPUpload, messages.Tools.SendToServer, false)
 					} else {
 						add(hitSFTPDownload, iconDownload, messages.SFTPDownload, false)
 						if view.lfolder.path != "" {
 							add(hitSFTPDownloadHere, iconFileDown, messages.Tools.DownloadHere, false)
 						}
 					}
-					if one && !local {
-						if !selected.IsDir() {
-							add(hitSFTPEditExternal, iconExternal, messages.Tools.ExtEditButton, false)
-						}
+					if one && !local && !selected.IsDir() {
+						add(hitSFTPEditExternal, iconExternal, messages.Tools.ExtEditButton, false)
+					}
+					if one {
 						add(hitSFTPRename, iconPencil, messages.SFTPRename, false)
-						add(hitSFTPChmod, iconLock, messages.SFTPPermissions, false)
-						if sftpOwnershipAvailable(session, view) {
-							add(hitSFTPChown, iconWrench, messages.SFTPOwnership, false)
-						}
-						if _, archive := state.selectedArchive(session, view); archive {
-							add(hitSFTPExtract, iconArchive, messages.Tools.Extract, false)
-						}
 					}
 					if !local {
+						add(hitSFTPChmod, iconLock, messages.SFTPPermissions, false)
+						if one && sftpOwnershipAvailable(session, view) {
+							add(hitSFTPChown, iconWrench, messages.SFTPOwnership, false)
+						}
+						if one {
+							if _, archive := state.selectedArchive(session, view); archive {
+								add(hitSFTPExtract, iconArchive, messages.Tools.Extract, false)
+							}
+						}
 						add(hitSFTPMove, iconFolderOpen, messages.SFTPMove, false)
+					} else if localChmodEnabled() {
+						// Windows keeps this computer's permissions as ACLs,
+						// not as a mode, so there is nothing to offer there.
+						add(hitSFTPChmod, iconLock, messages.SFTPPermissions, false)
 					}
-					add(hitSFTPDelete, iconTrash, messages.SFTPDelete, true)
+					add(hitSFTPCopyFiles, iconCopy, messages.SFTPWindow.CopyFiles, false)
+					addIcon(hitSFTPPasteFiles, iconPaste, messages.SFTPWindow.PasteFiles, opBusy || !pasteReady, false)
+					add(hitSFTPProperties, iconInfo, messages.SFTPWindow.PropertiesTitle, false)
+					// One remote deletion at a time: the next waits for it.
+					addIcon(hitSFTPDelete, iconTrash, messages.SFTPDelete, opBusy || !local && view.deletingRemote(), true)
 				})
 				details := ""
 				if one {
@@ -422,15 +470,17 @@ func (state *State) declareSFTPPanel(c ui.C) {
 			statusRow = statusRow.Height(28)
 		}
 		statusRow.Children(func() {
-			if view.busy || local && view.localBusy {
+			if view.busy || local && view.localBusy || deleting {
 				ui.Spinner(c).Size(16, 16)
 			}
-			if folder.searching() {
+			if view.errorText != "" {
+				state.declareSFTPError(c, view, status)
+			} else if folder.searching() {
 				ui.Paragraph(c, status, 3).FontSize(metrics.FontSizeS).Weight(gfx.WeightMedium).Color(statusColor).Grow(1).MarginSides(4, 0, 4, 0)
 			} else {
 				ui.Text(c, status).FontSize(metrics.FontSizeS).Weight(gfx.WeightMedium).Color(statusColor).Ellipsis().Grow(1)
 			}
-			if view.busy {
+			if view.busy || deleting {
 				cancel := ui.Button(c, messages.SFTPCancelTransfer).Small().Outline()
 				if cancel.Clicked() {
 					state.cancelSFTPOperation(view)
@@ -480,10 +530,8 @@ func (state *State) paintSFTPPanelColumnDividers(canvas *gfx.Canvas) {
 	if header.Width <= 16 || header.Height <= 0 {
 		return
 	}
-	s.columnArea = gfx.Rect{X: header.X + 8, Y: header.Y, Width: header.Width - 16, Height: header.Height}
-	ids := [2]gfx.ID{hitSFTPPanelColumnDivider.At(0), hitSFTPPanelColumnDivider.At(1)}
-	paintSFTPColumnResize(canvas, state.Theme(), s.columnArea, s.columnWidths, 0, ids,
-		state.messages.Tools.FilesResizeColumn, s.columnColumns[:], s.columnDividers[:], s.columnHits[:])
+	s.columnArea = gfx.Rect{X: header.X + 8 - s.scrollX, Y: header.Y, Width: header.Width - 16, Height: header.Height}
+	state.paintSFTPColumnResize(canvas, s.columnArea, header, s.columnWidths, 0, hitSFTPPanelColumnDivider, 0)
 }
 
 func (state *State) paintSFTPList(canvas *gfx.Canvas, s *sftpPanelScratch, session *Session, view *sftpView) {
@@ -492,12 +540,20 @@ func (state *State) paintSFTPList(canvas *gfx.Canvas, s *sftpPanelScratch, sessi
 	searching, rows := folder.searching(), folder.shownRows()
 	body := s.listSlot.Rect()
 	folder.listHeight = body.Height
-	folder.visibleRows = max(0, int(body.Height/sftpRowHeight))
+	viewportHeight := body.Height
 	if scroll := s.listSlot.ScrollState(); scroll != nil {
 		folder.listScroll = scroll
 		folder.scrollOffset = scroll.Offset
+		folder.scrollX = scroll.OffsetX
 		folder.first = max(0, int(scroll.Offset/sftpRowHeight))
+		if scroll.Viewport > 0 {
+			viewportHeight = scroll.Viewport
+		}
+		if snapSFTPScroll(scroll.OffsetX) != s.scrollX {
+			canvas.RequestFrame()
+		}
 	}
+	folder.visibleRows = max(0, int(viewportHeight/sftpRowHeight))
 
 	if !searching {
 		if header := s.listHeader.Rect(); header.Height > 0 {
@@ -572,21 +628,26 @@ func (state *State) afterSFTPListChoice(view *sftpView, folder *sftpFolder) {
 	}
 }
 
-func sftpColumnWidths(width float32) (size, modified float32) {
-	modified = 82
+// sftpColumnWidths is the default size and modification-time widths for a
+// list whose columns have width. They keep the room-based defaults as a floor
+// and grow to the measured date when the interface font or text size needs
+// more, so the modification time is never cut off by default.
+func (state *State) sftpColumnWidths(width float32) (size, modified float32) {
+	modified, size = 82, 54
+	content := state.sftpColumnShortText
 	if width >= 360 {
-		modified = 108
+		modified, size = 108, 64
+		content = state.sftpColumnModifiedText
 	}
-	size = 54
-	if width >= 360 {
-		size = 64
+	if content > 0 {
+		modified = max(modified, content+sftpColumnNameGap)
 	}
 	return
 }
 
 // declareSFTPColumnHeader declares one column of the list's header: its label,
 // which sorts the list by that column, and the arrow when it does.
-func (state *State) declareSFTPColumnHeader(c ui.C, folder *sftpFolder, column int, label string, width float32, grow bool) {
+func (state *State) declareSFTPColumnHeader(c ui.C, folder *sftpFolder, column int, label string, width float32) {
 	id := hitSFTPColumnList.At(column)
 	active := folder.sortChosen && folder.sortOrder.column == column
 	text := label
@@ -598,28 +659,24 @@ func (state *State) declareSFTPColumnHeader(c ui.C, folder *sftpFolder, column i
 		}
 	}
 	box := ui.Row(c).Height(sftpListHeaderHeight).Shrink(0)
-	if grow {
-		box = box.Grow(1)
-	} else {
-		box = box.Width(width)
-	}
+	box = box.Width(width)
 	box = box.Items(ui.Center).HitWith(id, text, gfx.HitOptions{Role: gfx.RoleButton, Selected: active, Hint: label})
+	if column > int(sftpColumnName) && state.sftpColumnReorderAvailable() {
+		drag := state.ensureSFTPPanelColumnDrag()
+		box = box.DragSource(&drag.state)
+		if drag.state.Dragging() && drag.state.Source() == id {
+			box = box.Opacity(0.45)
+		}
+	}
 	box.Children(func() {
 		color := state.pal.muted
 		if active {
 			color = state.pal.accent
 		}
 		textBox := ui.Text(c, text).FontSize(metrics.FontSizeS).Color(color).LineHeight(sftpListHeaderHeight).Ellipsis()
-		if grow {
-			textBox = textBox.Grow(1)
-		} else {
-			// The name starts at the list's left edge, like the rows under it
-			// and the detached window's header; the numeric columns end at
-			// their right edge.
-			textBox = textBox.Width(width - 4)
-			if column > 0 {
-				textBox = textBox.TextEnd()
-			}
+		textBox = textBox.Width(max(0, width-4))
+		if column > 0 {
+			textBox.TextEnd()
 		}
 	})
 }
@@ -628,7 +685,7 @@ func (state *State) declareSFTPColumnHeader(c ui.C, folder *sftpFolder, column i
 // which takes the room and ends with an ellipsis, and, when there is room, its
 // modification time. A selected row is tinted; the pointer lightens one. A
 // search result has its folder after the name, where the columns would be.
-func (state *State) declareSFTPListRow(row ui.ListRow, folder *sftpFolder, view *sftpView, result bool, sizeWidth, modifiedWidth, rowWidth float32, columns sftpColumnMetrics) {
+func (state *State) declareSFTPListRow(row ui.ListRow, folder *sftpFolder, view *sftpView, result bool, rowWidth float32, columns sftpColumnMetrics) {
 	rows := folder.shownRows()
 	if row.Index < 0 || row.Index >= len(rows) {
 		return
@@ -639,13 +696,19 @@ func (state *State) declareSFTPListRow(row ui.ListRow, folder *sftpFolder, view 
 	entry := &rows[row.Index]
 	c, canvas := row.C, row.C.Canvas()
 	pal := state.pal
-	name := entry.cells[1]
+	filename := entry.filenameLabel()
+	name := filename
 	if entry.entry.IsLink() && entry.entry.LinkTarget != "" {
-		name = entry.cells[1] + " → " + entry.entry.LinkTarget
+		name = filename + " → " + folder.displayFilename(entry.entry.LinkTarget)
 	}
-	nameColor := pal.text
+	// The name says what the mode says about the file; a broken link says
+	// something more urgent than either tone.
+	nameColor := state.sftpEntryNameColor(entry.entry.Mode)
 	if entry.entry.LinkBroken {
 		nameColor = pal.danger
+	}
+	if state.sftpCutRow(folder, entry.entry) {
+		nameColor = pal.muted
 	}
 	tint := gfx.Color{Alpha: 1} // a colored glyph keeps its own colors
 	if entry.mono {
@@ -666,37 +729,27 @@ func (state *State) declareSFTPListRow(row ui.ListRow, folder *sftpFolder, view 
 		state.declareSFTPRowIcon(c, entry, tint)
 		label := ui.Row(c).Grow(1).Clip().Items(ui.Center).MarginSides(0, 0, 0, 8)
 		label.Children(func() {
-			if result {
-				state.declareSFTPResultLabel(c, entry, nameColor, rowWidth)
+			if !result && state.declareSFTPRename(c, view, row.ID, entry.entry, view.local) {
 				return
 			}
-			if entry.matchEnd > entry.matchStart && entry.matchEnd <= len(entry.entry.Name) {
-				if prefix := entry.entry.Name[:entry.matchStart]; prefix != "" {
+			if result {
+				state.declareSFTPResultLabel(c, folder, entry, nameColor, rowWidth)
+				return
+			}
+			if entry.matchEnd > entry.matchStart && entry.matchEnd <= len(filename) {
+				if prefix := filename[:entry.matchStart]; prefix != "" {
 					ui.Text(c, prefix).FontSize(metrics.FontSizeM).Color(nameColor).Shrink(0)
 				}
-				state.declareSFTPMatch(c, entry.entry.Name[entry.matchStart:entry.matchEnd])
-				suffix := entry.entry.Name[entry.matchEnd:]
+				state.declareSFTPMatch(c, filename[entry.matchStart:entry.matchEnd])
+				suffix := filename[entry.matchEnd:]
 				if entry.entry.IsLink() && entry.entry.LinkTarget != "" {
-					suffix += " → " + entry.entry.LinkTarget
+					suffix += " → " + folder.displayFilename(entry.entry.LinkTarget)
 				}
 				ui.Text(c, suffix).FontSize(metrics.FontSizeM).Color(nameColor).Ellipsis().Grow(1)
 				return
 			}
 			nameText := ui.Text(c, name).FontSize(metrics.FontSizeM).Color(nameColor).Ellipsis().Grow(1)
-			available := rowWidth - 16 - sftpColumnIconWidth - sftpColumnNameGap
-			if state.sftpColumnResizeAvailable() {
-				available = columns.name - sftpColumnIconWidth - sftpColumnNameGap
-			} else {
-				for _, column := range state.sftpColumns.entries[1:] {
-					if !column.Enabled {
-						continue
-					}
-					available -= sizeWidth + sftpColumnNameGap
-					if column.Key == sftpColumnModified {
-						available += sizeWidth - modifiedWidth
-					}
-				}
-			}
+			available := columns[sftpColumnName] - sftpColumnIconWidth - sftpColumnNameGap
 			if available > 0 && canvas.TextWidth(name, metrics.FontSizeM) > available {
 				nameText.HitWith(row.ID, name, gfx.HitOptions{Hint: name, SkipFocus: true})
 			}
@@ -705,20 +758,27 @@ func (state *State) declareSFTPListRow(row ui.ListRow, folder *sftpFolder, view 
 			if !column.Enabled || result {
 				continue
 			}
-			if column.Key == sftpColumnSize {
-				ui.Text(c, entry.cells[2]).FontSize(metrics.FontSizeS).Color(pal.muted).Width(sizeWidth).TextEnd().Shrink(0)
-				continue
-			}
+			text := entry.columnText(column.Key)
 			if column.Key == sftpColumnModified {
-				date := entry.cells[3]
-				if modifiedWidth < 100 && len(date) > 5 {
-					date = date[5:] // drop the year
+				full := state.sftpColumnModifiedText
+				if full == 0 {
+					full = 100
 				}
-				ui.Text(c, date).FontSize(metrics.FontSizeS).Color(pal.muted).Width(modifiedWidth).TextEnd().Shrink(0)
+				if columns[column.Key] < full && len(text) > 5 {
+					text = text[5:]
+				}
 			}
+			ui.Text(c, text).FontSize(metrics.FontSizeS).Color(pal.muted).Width(columns[column.Key]).Ellipsis().TextEnd().Shrink(0)
 		}
 	}
 	box := row.Element.Height(sftpRowHeight).Shrink(0).Width(rowWidth).Items(ui.Center)
+	if view.rename == nil && !result && state.sftpPanelCanDrag(view, folder) {
+		drag := state.ensureSFTPPanelDrag(view)
+		box = box.DragSource(&drag.state)
+		if entry.entry.IsDir() && !entry.entry.LinkBroken {
+			box = box.DropTarget(&drag.state, drag.accept, drag.drop)
+		}
+	}
 	if background.Alpha == 0 && !focused {
 		// Most rows have nothing behind them: their parts go straight in the row.
 		box = box.PadX(8)
@@ -731,7 +791,7 @@ func (state *State) declareSFTPListRow(row ui.ListRow, folder *sftpFolder, view 
 	box.Children(func() {
 		inner := ui.Row(c).Fill().Items(ui.Center).PadX(8).Background(background).Radius(radius.control)
 		if focused {
-			inner.Border(1.5, pal.accent)
+			inner.Border(1.5, pal.focus)
 		}
 		inner.Children(contents)
 	})
@@ -748,9 +808,9 @@ func (state *State) declareSFTPMatch(c ui.C, match string) {
 // match marked, then its folder, which gives way when room is short. A folder
 // too long for the room loses its middle, as the first and the last folders say
 // the most about where a file is.
-func (state *State) declareSFTPResultLabel(c ui.C, row *sftpRow, nameColor gfx.Color, rowWidth float32) {
+func (state *State) declareSFTPResultLabel(c ui.C, folder *sftpFolder, row *sftpRow, nameColor gfx.Color, rowWidth float32) {
 	pal, canvas := state.pal, c.Canvas()
-	name := row.entry.Name
+	name := row.filenameLabel()
 	start, end := row.matchStart, row.matchEnd
 	if end <= start || end > len(name) {
 		start, end = 0, 0
@@ -770,7 +830,7 @@ func (state *State) declareSFTPResultLabel(c ui.C, row *sftpRow, nameColor gfx.C
 	// Left for the folder: the row less its padding, the icon, the gaps and the
 	// name, which is a little wider in its heavy match.
 	room := rowWidth - 16 - 30 - 16 - canvas.TextWidth(name, metrics.FontSizeM) - 6
-	where := elideSFTPFolder(row.where, func(text string) bool { return canvas.TextWidth(text, metrics.FontSizeS) <= room })
+	where := elideSFTPFolder(folder.displayFilename(row.where), func(text string) bool { return canvas.TextWidth(text, metrics.FontSizeS) <= room })
 	ui.Text(c, where).FontSize(metrics.FontSizeS).Color(pal.muted).Ellipsis().Grow(1).MarginSides(0, 0, 0, 8)
 }
 
@@ -797,7 +857,12 @@ func elideSFTPFolder(dir string, fits func(string) bool) string {
 // while the path is being edited, else the folders of the path as links. width is
 // the room the row has, for folding the leading folders away.
 func (state *State) declareSFTPAddress(c ui.C, folder *sftpFolder, fieldID, editID gfx.ID, links gfx.Scope, width float32, readOnly bool, placeholder string) ui.Box {
+	return state.declareSFTPAddressWithDrag(c, folder, fieldID, editID, links, width, readOnly, placeholder, nil)
+}
+
+func (state *State) declareSFTPAddressWithDrag(c ui.C, folder *sftpFolder, fieldID, editID gfx.ID, links gfx.Scope, width float32, readOnly bool, placeholder string, drag *sftpPanelDrag) ui.Box {
 	if state.sftpPathVisible(folder) {
+		folder.crumbBoxes = folder.crumbBoxes[:0]
 		editor := folder.pathInput()
 		label := state.messages.Tools.FilesPathLabel
 		if readOnly {
@@ -810,19 +875,33 @@ func (state *State) declareSFTPAddress(c ui.C, folder *sftpFolder, fieldID, edit
 				Border(1, theme.Input).Radius(theme.Metrics.RadiusControl).
 				HitWith(fieldID, label, gfx.HitOptions{Role: gfx.RoleTextField})
 		}
-		if folder.pathUIEditor != editor {
-			folder.pathUI.Bind(editor)
-			folder.pathUIEditor = editor
-		}
-		return ui.TextFieldID(c, fieldID, &folder.pathUI, label, placeholder).Height(32).Grow(1)
+		// Paint with PlatformEditing so long directory paths scroll horizontally
+		// with the caret and native pointer hit-testing stays aligned with the
+		// visible text.
+		value := editor.String()
+		theme := state.Theme()
+		return ui.Slot(c).Height(32).Grow(1).Draw(func(d *ui.DrawContext) {
+			focused := d.Canvas.Focused() == fieldID
+			components.PaintInput(d.Canvas, theme, d.Rect, components.InputSnapshot{
+				ID:              fieldID,
+				Label:           label,
+				Value:           value,
+				Placeholder:     placeholder,
+				Hint:            placeholder,
+				Focused:         focused,
+				PlatformEditing: focused && value != "",
+			})
+		})
 	}
-	return state.declareSFTPBreadcrumbs(c, folder.crumbs, editID, links, width, placeholder)
+	return state.declareSFTPBreadcrumbs(c, folder, editID, links, width, placeholder, drag)
 }
 
 // declareSFTPBreadcrumbs declares the path as links, keeping the folders nearest
 // the current one and folding the rest into an ellipsis when the path is wider
 // than width.
-func (state *State) declareSFTPBreadcrumbs(c ui.C, crumbs []sftpCrumb, edit gfx.ID, links gfx.Scope, width float32, placeholder string) ui.Box {
+func (state *State) declareSFTPBreadcrumbs(c ui.C, folder *sftpFolder, edit gfx.ID, links gfx.Scope, width float32, placeholder string, drag *sftpPanelDrag) ui.Box {
+	crumbs := folder.crumbs
+	folder.crumbBoxes = folder.crumbBoxes[:0]
 	// The path reads at the size of the list under it, not the theme's caption.
 	// A separator is a chevron the size of the text with gap-2.5 (10) on each side.
 	const size, separator = float32(13), float32(33)
@@ -854,10 +933,15 @@ func (state *State) declareSFTPBreadcrumbs(c ui.C, crumbs []sftpCrumb, edit gfx.
 				ui.Text(c, label).FontSize(size).Color(theme.Foreground).Ellipsis()
 				continue
 			}
-			ui.Text(c, label).FontSize(size).Color(theme.MutedForeground).Ellipsis().
-				HitWith(links.At(index), label, gfx.HitOptions{Role: gfx.RoleLink}).
+			crumbID := links.At(index)
+			box := ui.Text(c, label).FontSize(size).Color(theme.MutedForeground).Ellipsis().
+				HitWith(crumbID, label, gfx.HitOptions{Role: gfx.RoleLink}).
 				Hover(ui.Look{}.Color(theme.Foreground)).
 				Pressed(ui.Look{}.Color(theme.Foreground))
+			if drag != nil {
+				box = box.HitOutset(3, 3, 3, 3).DropTarget(&drag.state, drag.accept, drag.drop)
+			}
+			folder.crumbBoxes = append(folder.crumbBoxes, sftpCrumbBox{path: crumbs[index].path, box: box})
 		}
 	})
 	return row
@@ -934,12 +1018,16 @@ func (state *State) declareSFTPEditor(c ui.C) {
 		ui.Text(c, messages.SFTPEditSafety).FontSize(metrics.FontSizeS).Weight(gfx.WeightMedium).Color(pal.muted).LineHeight(22).MarginSides(10, 0, 6, 0)
 		view.editField.Bind(&view.editEditor)
 		view.editField.Disabled = view.busy
-		editor.textarea = ui.TextAreaID(c, hitSFTPEditor, &view.editField, messages.SFTPEditLabel, "").Grow(1).MinHeight(64)
+		editor.textarea = ui.TextArea(c, &view.editField, messages.SFTPEditLabel, "", ui.WithID(hitSFTPEditor)).Grow(1).MinHeight(64)
 		ui.Row(c).Height(28).Shrink(0).Gap(8).Items(ui.Center).MarginSides(14, 0, 0, 0).Children(func() {
 			if view.busy {
 				ui.Spinner(c).Size(16, 16)
 			}
-			ui.Text(c, status).FontSize(metrics.FontSizeS).Weight(gfx.WeightMedium).Color(statusColor).Ellipsis().Grow(1)
+			if view.errorText != "" {
+				state.declareSFTPError(c, view, status)
+			} else {
+				ui.Text(c, status).FontSize(metrics.FontSizeS).Weight(gfx.WeightMedium).Color(statusColor).Ellipsis().Grow(1)
+			}
 			if view.busy {
 				// With the file list's own place for it: in the header it did not
 				// fit beside the other three in a panel this narrow.
@@ -950,6 +1038,31 @@ func (state *State) declareSFTPEditor(c ui.C) {
 			}
 		})
 	})
+}
+
+// declareSFTPError declares the error line of the files panel. An error names
+// the path and the system's reason, which a panel this narrow cuts short, so
+// the line's tooltip shows it whole and a click copies it whole.
+func (state *State) declareSFTPError(c ui.C, view *sftpView, message string) {
+	m := state.messages
+	line := ui.Text(c, message).FontSize(metrics.FontSizeS).Weight(gfx.WeightMedium).Color(state.pal.danger).Ellipsis().Grow(1).
+		HitWith(hitSFTPErrorCopy, message, gfx.HitOptions{Role: gfx.RoleButton, Cursor: gfx.PointerCursorHand, Hint: m.SFTPErrorCopyHint}).
+		Tooltip(message + "\n" + m.SFTPErrorCopyHint)
+	if line.Clicked() {
+		state.copySFTPError(view, message)
+	}
+}
+
+// copySFTPError puts the error line on the clipboard and says that it did.
+func (state *State) copySFTPError(view *sftpView, message string) {
+	if state.options.SetClipboardText == nil {
+		return
+	}
+	if err := state.options.SetClipboardText(message); err != nil {
+		state.fileOpenNotice(view.detached, state.messages.SFTPFiles, err.Error(), components.ToastError)
+		return
+	}
+	state.fileOpenNotice(view.detached, state.messages.SFTPFiles, state.messages.SFTPErrorCopied, components.ToastSuccess)
 }
 
 // declareSFTPDialog declares the open file dialog in the page that hosts the
@@ -978,15 +1091,14 @@ func (state *State) declareSFTPDialog(c ui.C, viewport gfx.Rect, view *sftpView)
 			}
 			description = fmt.Sprintf(m.BrowseCreateDescriptionFmt, side, request.paths[request.side])
 		}
+	case sftpDialogCreateFile:
+		title = messages.SFTPNewFileTitle
+		fieldLabel = messages.SFTPFileName
+		submitLabel = messages.SFTPCreateFile
 	case sftpDialogCreateDirectory:
 		title = messages.SFTPNewDirectoryTitle
 		fieldLabel = messages.SFTPDirectoryName
 		submitLabel = messages.SFTPCreateDirectory
-	case sftpDialogRename:
-		title = messages.SFTPRenameTitle
-		description = messages.SFTPRenameDescription
-		fieldLabel = messages.SFTPNewName
-		submitLabel = messages.SFTPRenameSubmit
 	case sftpDialogMove:
 		title = messages.SFTPMoveTitle
 		description = messages.SFTPMoveDescription
@@ -994,14 +1106,14 @@ func (state *State) declareSFTPDialog(c ui.C, viewport gfx.Rect, view *sftpView)
 		submitLabel = messages.SFTPMoveSubmit
 	case sftpDialogDelete:
 		title = messages.SFTPDeleteFileTitle
-		description = fmt.Sprintf(messages.SFTPDeleteDescriptionFmt, view.dialogEntry.Name)
+		description = fmt.Sprintf(messages.SFTPDeleteDescriptionFmt, view.active().displayFilename(view.dialogEntry.Name))
 		if len(view.dialogEntries) > 1 {
 			title = messages.SFTPDeleteSelectionTitle
 			description = fmt.Sprintf(messages.SFTPDeleteSelectionFmt, len(view.dialogEntries))
 		} else if view.dialogEntry.IsDir() && !view.dialogEntry.IsLink() {
 			// A folder goes with everything in it; the confirmation says so.
 			title = messages.SFTPDeleteDirectoryTitle
-			description = fmt.Sprintf(messages.SFTPDeleteFolderContentsFmt, view.dialogEntry.Name)
+			description = fmt.Sprintf(messages.SFTPDeleteFolderContentsFmt, view.active().displayFilename(view.dialogEntry.Name))
 		}
 		submitLabel = messages.SFTPDeleteConfirm
 		initialFocus = hitSFTPDialogCancel
@@ -1028,12 +1140,22 @@ func (state *State) declareSFTPDialog(c ui.C, viewport gfx.Rect, view *sftpView)
 		submitLabel = messages.Tools.LinkCreate
 	case sftpDialogExtract:
 		title = messages.Tools.ExtractTitle
-		description = fmt.Sprintf(messages.Tools.ExtractDescriptionFmt, view.dialogEntry.Name)
+		if view.extractIntoCurrent {
+			format := messages.Tools.ExtractCurrentDescriptionFmt
+			if archiveKindOf(view.dialogEntry.Name) == archiveZip {
+				// unzip -n skips what already exists instead of replacing it.
+				format = messages.Tools.ExtractCurrentZipDescriptionFmt
+			}
+			description = fmt.Sprintf(format, view.active().displayFilename(view.dialogEntry.Name))
+			initialFocus = hitSFTPExtractDirect
+		} else {
+			description = fmt.Sprintf(messages.Tools.ExtractDescriptionFmt, view.active().displayFilename(view.dialogEntry.Name))
+		}
 		fieldLabel = messages.Tools.ExtractFolder
 		submitLabel = messages.Tools.ExtractConfirm
 	case sftpDialogCompress:
 		title = messages.Tools.CompressTitle
-		description = fmt.Sprintf(messages.Tools.CompressDescriptionFmt, view.dialogEntry.Name)
+		description = fmt.Sprintf(messages.Tools.CompressDescriptionFmt, state.archiveSourceName(view, view.archiveDialogSources()))
 		fieldLabel = messages.Tools.CompressName
 		submitLabel = messages.Tools.CompressConfirm
 	case sftpDialogDiscardEdit:
@@ -1068,9 +1190,13 @@ func (state *State) declareSFTPDialog(c ui.C, viewport gfx.Rect, view *sftpView)
 	body := float32(0) // a confirmation is only its text
 	switch {
 	case view.dialog == sftpDialogDelete:
-		// The method label, its one-line hint and the choice control; the
+		// The method label, its wrapped hint and the choice control; the
 		// dialog's error, when one is left from a failed queue, follows them.
-		body = 6 + 18 + 4 + 36 + 4 + c.Theme().Metrics.ControlHeight
+		hintLayout := dialogContentRect(c.Canvas(), *c.Theme(), viewport, 520, description, 0)
+		hintWidth := max(hintLayout.Body.Width-8, 1)
+		hintLines := c.Canvas().WrapLines(nil, state.messages.SFTPDeleteMethodHint, c.Theme().Metrics.FontSizeS, gfx.WeightRegular, hintWidth, math.MaxInt32)
+		hintHeight := float32(max(len(hintLines), 1)) * 18
+		body = 6 + 18 + 4 + hintHeight + 4 + c.Theme().Metrics.ControlHeight
 		if showError {
 			body += 4 + 20
 		}
@@ -1082,8 +1208,14 @@ func (state *State) declareSFTPDialog(c ui.C, viewport gfx.Rect, view *sftpView)
 		body = 6 + 2*dialogRowHeight(c.Theme()) // two fields: the link's name and target, or the owner and group
 	case view.dialog == sftpDialogChmod:
 		// The octal field, then the permission grid: a 16px header row and
-		// three 24px rows, with a 4px gap between them.
+		// three 24px rows, with a 4px gap between them. A selected folder can
+		// also opt into the same mode below it.
 		body = 6 + dialogRowHeight(c.Theme()) + 16 + 3*24 + 3*4
+		if sftpChmodRecursiveAvailable(view) {
+			body += 8 + c.Theme().Metrics.ControlHeight
+		}
+	case view.dialog == sftpDialogExtract || view.dialog == sftpDialogCompress:
+		body = withError(6+dialogRowHeight(c.Theme())+8+c.Theme().Metrics.ControlHeight, view.dialogError)
 	case fieldDialog:
 		body = 6 + dialogRowHeight(c.Theme())
 	}
@@ -1143,7 +1275,7 @@ func (state *State) declareSFTPChmodBit(c ui.C, id gfx.ID, label string, checked
 			border.Alpha *= .4
 			ink.Alpha *= .4
 		}
-		d.Canvas.Rounded(box, 3, fill)
+		d.Canvas.Rounded(box, cornerPx(3), fill)
 		d.Canvas.RoundedOutline(box, 3, 1, border)
 		if checked {
 			d.Canvas.DrawIcon(lucideIcons[iconCheck], gfx.Rect{X: box.X + 2, Y: box.Y + 2, Width: 12, Height: 12}, ink)
@@ -1165,15 +1297,22 @@ func (state *State) declareSFTPDialogField(c ui.C, view *sftpView, i int, label 
 	if i == 1 {
 		id = hitSFTPDialogField2
 	}
-	invalid := i == 0 && view.dialogError != ""
+	disabled := i == 0 && view.dialog == sftpDialogExtract && view.extractIntoCurrent
+	invalid := !disabled && i == 0 && view.dialogError != ""
 	row := &view.dialogRows[i]
 	row.Invalid = invalid
 	row.Error = ""
-	if i == 0 {
+	if i == 0 && !disabled {
 		row.Error = view.dialogError
 	}
-	ui.FormField(c, row, label).FillWidth().Height(dialogRowHeight(c.Theme())).Shrink(0).Children(func() {
-		ui.TextFieldID(c, id, &view.dialogTexts[i], label, "")
+	view.dialogTexts[i].Disabled = disabled
+	view.dialogTexts[i].Invalid = invalid
+	height := dialogRowHeight(c.Theme())
+	if view.dialog == sftpDialogExtract || view.dialog == sftpDialogCompress {
+		height = withError(height, row.Error)
+	}
+	ui.FormField(c, row, label).FillWidth().Height(height).Shrink(0).Children(func() {
+		ui.TextField(c, &view.dialogTexts[i], label, "", ui.WithID(id)).Disabled(disabled)
 	})
 }
 
@@ -1203,7 +1342,7 @@ func (state *State) declareSFTPOwnershipFields(c ui.C, view *sftpView) {
 		}
 		var input ui.Box
 		ui.FormField(c, row, labels[field]).FillWidth().Height(dialogRowHeight(c.Theme())).Shrink(0).Children(func() {
-			input = ui.TextFieldID(c, id, &view.chownTexts[field], labels[field], "").Height(32)
+			input = ui.TextField(c, &view.chownTexts[field], labels[field], "", ui.WithID(id)).Height(32)
 			// A typed change opens the suggestions; the field reports an edit,
 			// and a suggestion the program wrote is not one.
 			if input.Changed() && editor.String() != view.ownership.lastQuery[field] {
@@ -1240,7 +1379,7 @@ func (state *State) declareSFTPOwnershipPopup(c ui.C, view *sftpView, field int,
 		Scope: dialogScope, DismissID: hitSFTPChownDismiss,
 		Side: components.PopoverBottom, Align: ui.Start, Offset: 8, Width: width,
 	}
-	ui.PopoverWith(c, anchor, &view.ownership.open[field], spec, func() {
+	ui.Popover(c, anchor, &view.ownership.open[field], spec, func() {
 		ui.Column(c).Gap(2).Children(func() {
 			if len(matches) == 0 {
 				ui.Text(c, messages.SFTPOwnershipNoMatches).FontSize(metrics.FontSizeS).
@@ -1291,18 +1430,22 @@ func (state *State) declareSFTPDialogBody(c ui.C, view *sftpView) {
 				theme := c.Theme()
 				ui.Text(c, state.messages.SFTPDeleteMethodLabel).FontSize(theme.Metrics.FontSizeM).
 					Weight(gfx.WeightMedium).Color(state.pal.text).Ellipsis()
-				ui.Text(c, state.messages.SFTPDeleteMethodHint).FontSize(theme.Metrics.FontSizeS).
-					Color(state.pal.muted).LineHeight(18).Height(36)
+				ui.Wrap(c, state.messages.SFTPDeleteMethodHint).FillWidth().FontSize(theme.Metrics.FontSizeS).
+					Color(state.pal.muted).LineHeight(18)
 				ui.Choice(c, &view.deleteMethod, sftpDeleteMethods[:], state.sftpDeleteMethodLabel).
 					Height(theme.Metrics.ControlHeight)
 				if showError {
-					ui.Text(c, view.dialogError).FontSize(theme.Metrics.FontSizeS).
-						Weight(gfx.WeightMedium).Color(state.pal.danger).Ellipsis()
+					ui.TextSelectionArea(c, &view.dialogErrorSelection).Children(func() {
+						ui.Text(c, view.dialogError).FontSize(theme.Metrics.FontSizeS).
+							Weight(gfx.WeightMedium).Color(state.pal.danger).Ellipsis()
+					})
 				}
 			})
 		case view.dialog == sftpDialogDeleteForce && showError:
-			ui.Text(c, view.dialogError).FontSize(c.Theme().Metrics.FontSizeS).
-				Weight(gfx.WeightMedium).Color(state.pal.danger).Ellipsis()
+			ui.TextSelectionArea(c, &view.dialogErrorSelection).Children(func() {
+				ui.Text(c, view.dialogError).FontSize(c.Theme().Metrics.FontSizeS).
+					Weight(gfx.WeightMedium).Color(state.pal.danger).Ellipsis()
+			})
 		case sftpDialogShowsField(view.dialog):
 			inner := ui.Column(c).Shrink(0).Gap(8).PadSides(6, 4, 0, 4)
 			inner.Children(func() {
@@ -1314,8 +1457,19 @@ func (state *State) declareSFTPDialogBody(c ui.C, view *sftpView) {
 				if view.dialog == sftpDialogSymlink {
 					state.declareSFTPDialogField(c, view, 1, state.messages.Tools.LinkTarget)
 				}
+				if view.dialog == sftpDialogCompress {
+					state.declareSFTPCompressFormat(c, view)
+				}
 				if view.dialog == sftpDialogChmod {
 					view.dialogChmod = state.declareSFTPChmodGrid(c, view)
+					if sftpChmodRecursiveAvailable(view) {
+						ui.Checkbox(c, state.pageFlag(view.chmodRecursive), state.messages.SFTPPermissionsRecursive).
+							Hit(hitSFTPChmodRecursive, state.messages.SFTPPermissionsRecursive).Grow(1)
+					}
+				}
+				if view.dialog == sftpDialogExtract {
+					ui.Checkbox(c, state.pageFlag(view.extractIntoCurrent), state.messages.Tools.ExtractDirect).
+						Hit(hitSFTPExtractDirect, state.messages.Tools.ExtractDirect).Grow(1)
 				}
 			})
 			if view.dialog == sftpDialogChown {
@@ -1330,6 +1484,35 @@ func (state *State) declareSFTPDialogBody(c ui.C, view *sftpView) {
 				}
 				inner.DrawOver(view.fieldWidthDraw)
 			}
+		}
+	})
+}
+
+var sftpCompressFormats = [...]string{".tar.gz", ".zip"}
+
+func sftpCompressFormatLabel(suffix string) string {
+	if suffix == ".zip" {
+		return "ZIP"
+	}
+	return "tar.gz"
+}
+
+func (state *State) declareSFTPCompressFormat(c ui.C, view *sftpView) {
+	// Submission trims the filename. Keep any trailing space the user typed
+	// when replacing the suffix immediately before it.
+	name := strings.TrimRightFunc(view.dialogEditor.String(), unicode.IsSpace)
+	suffix := compressSuffix(name)
+	view.compressFormat = suffix
+	if suffix == ".tgz" {
+		view.compressFormat = ".tar.gz"
+	}
+	label := state.messages.Tools.CompressFormat
+	ui.Row(c).FillWidth().Height(c.Theme().Metrics.ControlHeight).Items(ui.Center).Gap(8).Children(func() {
+		ui.Text(c, label).FontSize(c.Theme().Metrics.FontSizeM).Color(state.pal.text)
+		if ui.Choice(c, &view.compressFormat, sftpCompressFormats[:], sftpCompressFormatLabel).Label(label).Grow(1).Changed() {
+			end := utf8.RuneCountInString(name)
+			view.dialogEditor.ReplaceRange(text.Range{Start: end - len(suffix), End: end}, view.compressFormat)
+			view.dialogError = ""
 		}
 	})
 }
@@ -1375,6 +1558,17 @@ func (state *State) declareSFTPChmodGrid(c ui.C, view *sftpView) [9]ui.Box {
 // panelHeaderMenuRows is the docked panel's More menu: the actions its narrow
 // header could not fit, the history, the filters, follow and the editor, and the
 // folder-size action. The rows keep the identities its dispatcher knows.
+// sftpHeaderToolShown reports whether the docked panel's header shows the
+// button with this identity, rather than leaving it to the overflow menu.
+func (state *State) sftpHeaderToolShown(id gfx.ID) bool {
+	for _, tool := range state.chrome.sftpPanel.headerTools {
+		if tool.id == id {
+			return true
+		}
+	}
+	return false
+}
+
 func (state *State) panelHeaderMenuRows(folder *sftpFolder, view *sftpView) menuRows {
 	m := state.messages
 	tools := m.Tools
@@ -1399,16 +1593,13 @@ func (state *State) panelHeaderMenuRows(folder *sftpFolder, view *sftpView) menu
 	if len(folder.history.recent) > 0 {
 		rows.add(components.ContextMenuItem{Label: tools.FilesRecent, Disabled: true})
 		for index, directory := range folder.history.recent {
-			rows.add(components.ContextMenuItem{ID: sftpRecentHits.At(index), Label: directory, Hint: directory, Disabled: !ready, Selected: directory == folder.path})
+			rows.add(components.ContextMenuItem{ID: sftpRecentHits.At(index), Label: folder.displayFilename(directory), Hint: folder.displayFilename(directory), Disabled: !ready, Selected: directory == folder.path})
 		}
 	}
 	rows.add(components.ContextMenuItem{ID: hitSFTPHeaderFilter, Label: tools.FilesFilterLabel, Icon: lucideIcons[iconSearch], Kind: components.ContextMenuCheckbox, Checked: folder.filterOpen || folder.filterInputEditor().String() != ""})
-	hiddenIcon, hiddenLabel := uint8(iconEyeOff), tools.FilesShowHidden
-	if folder.showHidden {
-		hiddenIcon, hiddenLabel = iconEye, tools.FilesHideHidden
+	if !state.sftpHeaderToolShown(hitSFTPFollowToggle) {
+		rows.add(components.ContextMenuItem{ID: hitSFTPHeaderFollow, Label: tools.FilesFollow, Icon: lucideIcons[iconFollowFolder], Kind: components.ContextMenuCheckbox, Checked: !state.sftpFollowOff})
 	}
-	rows.add(components.ContextMenuItem{ID: hitSFTPHeaderHidden, Label: hiddenLabel, Icon: lucideIcons[hiddenIcon], Kind: components.ContextMenuCheckbox, Checked: folder.showHidden})
-	rows.add(components.ContextMenuItem{ID: hitSFTPHeaderFollow, Label: tools.FilesFollow, Icon: lucideIcons[iconFollowFolder], Kind: components.ContextMenuCheckbox, Checked: !state.sftpFollowOff})
 	if label, disabled := state.sftpEditorItem(view, folder); label != "" {
 		rows.add(components.ContextMenuItem{ID: hitSFTPHeaderEditor, Label: label, Icon: lucideIcons[iconExternal], Disabled: disabled})
 	}

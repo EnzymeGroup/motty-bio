@@ -22,6 +22,11 @@ type canvas struct {
 	bells         int
 	text          string
 	updates       int
+	cursorHotX    int
+	cursorHotY    int
+	cursorWidth   int
+	cursorHeight  int
+	cursorBGRA    []byte
 }
 
 func (c *canvas) Resize(width, height int) {
@@ -63,6 +68,14 @@ func (c *canvas) Fill(x, y, width, height int, blue, green, red byte) {
 func (c *canvas) Bell()                  { c.mu.Lock(); c.bells++; c.mu.Unlock() }
 func (c *canvas) ServerText(text string) { c.mu.Lock(); c.text = text; c.mu.Unlock() }
 func (c *canvas) Flush()                 {}
+
+func (c *canvas) Cursor(hotX, hotY, width, height int, bgra []byte) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.cursorHotX, c.cursorHotY = hotX, hotY
+	c.cursorWidth, c.cursorHeight = width, height
+	c.cursorBGRA = append([]byte(nil), bgra...)
+}
 
 func (c *canvas) at(x, y int) [3]byte {
 	c.mu.Lock()
@@ -398,6 +411,7 @@ func TestServerRefusalUsesTheNegotiatedVersionSecurityFormat(t *testing.T) {
 		{"RFB 003.003\n", "RFB 003.003\n", u32(0)},
 		{"RFB 003.007\n", "RFB 003.007\n", []byte{0}},
 		{"RFB 003.008\n", "RFB 003.008\n", []byte{0}},
+		{"RFB 004.001\n", "RFB 003.008\n", []byte{0}},
 		{"RFB 005.000\n", "RFB 003.008\n", []byte{0}},
 	} {
 		t.Run(version.banner[:11], func(t *testing.T) {
@@ -473,6 +487,23 @@ func TestRefusesWhatIsNotRFBAndOversizeDesktops(t *testing.T) {
 	if !errors.Is(err, ErrProtocol) {
 		t.Fatalf("err = %v, want a refusal of the huge name", err)
 	}
+}
+
+func TestAcceptsLargeMultiMonitorDesktop(t *testing.T) {
+	client, err := connect(t, Config{}, func(s *server) {
+		s.write([]byte("RFB 003.008\n"))
+		s.read(12)
+		s.write([]byte{1, 1})
+		s.read(1)
+		s.write(u32(0))
+		s.read(1)
+		s.write(serverInit(3840, 12960, "multi-monitor"))
+		s.read(20 + 4 + 4*len(DefaultEncodings))
+	})
+	if err != nil {
+		t.Fatalf("connect(3840x12960) err = %v", err)
+	}
+	client.Close()
 }
 
 // pixels returns n pixels of one color in wire order.
@@ -718,6 +749,77 @@ func TestClipboardBellAndInactiveClientAsksForNothing(t *testing.T) {
 	wait(t, done)
 }
 
+// A server that offers the Fence extension gets its request answered, and an
+// idle connection then uses that extension to keep itself alive.
+func TestIdleKeepAliveWithFence(t *testing.T) {
+	sink := &canvas{}
+	clientSide, serverSide := pair(t)
+	s := &server{t: t, conn: serverSide}
+	go s.handshake("008", 1, "", 20, 10)
+	client, err := Connect(clientSide, Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.keepAliveEvery = 10 * time.Millisecond
+	done := run(client, sink)
+	s.readRequest()
+	// The server confirms the pseudo-encoding the way TigerVNC does: a fence
+	// request with a four-byte payload naming the probe.
+	payload := u32(0)
+	s.write([]byte{248, 0, 0, 0}, []byte{0x80, 0, 0, 0}, []byte{4}, payload)
+	reply := s.read(9 + 4)
+	if reply[0] != 248 || binary.BigEndian.Uint32(reply[4:]) != 0 || reply[8] != 4 || !bytes.Equal(reply[9:], payload) {
+		t.Fatalf("fence reply = %v", reply)
+	}
+	keepalive := s.read(9)
+	if keepalive[0] != 248 || binary.BigEndian.Uint32(keepalive[4:]) != 0x80000000 || keepalive[8] != 0 {
+		t.Fatalf("idle keepalive = %v", keepalive)
+	}
+	s.finish()
+	wait(t, done)
+}
+
+// UltraVNC offers its one-byte keepalive once the client lists its
+// pseudo-encoding, and an idle connection sends it from then on.
+func TestIdleKeepAliveWithUltraVNC(t *testing.T) {
+	sink := &canvas{}
+	clientSide, serverSide := pair(t)
+	s := &server{t: t, conn: serverSide}
+	go s.handshake("008", 1, "", 20, 10)
+	client, err := Connect(clientSide, Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.keepAliveEvery = 10 * time.Millisecond
+	done := run(client, sink)
+	s.readRequest()
+	s.write([]byte{13})
+	if got := s.read(1); got[0] != 13 {
+		t.Fatalf("idle keepalive = %v", got)
+	}
+	s.finish()
+	wait(t, done)
+}
+
+// A fence larger than the extension allows is a protocol error, not a reason to
+// read an unbounded payload.
+func TestFencePayloadLimit(t *testing.T) {
+	sink := &canvas{}
+	clientSide, serverSide := pair(t)
+	s := &server{t: t, conn: serverSide}
+	go s.handshake("008", 1, "", 20, 10)
+	client, err := Connect(clientSide, Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := run(client, sink)
+	s.readRequest()
+	s.write([]byte{248, 0, 0, 0}, []byte{0x80, 0, 0, 0}, []byte{maxFencePayload + 1})
+	if err := wait(t, done); !errors.Is(err, ErrProtocol) {
+		t.Fatalf("err = %v, want a protocol error for the oversized fence", err)
+	}
+}
+
 func TestInputMessages(t *testing.T) {
 	sink := &canvas{}
 	clientSide, serverSide := pair(t)
@@ -863,4 +965,67 @@ func TestVNCResponseMatchesAnIndependentDESImplementation(t *testing.T) {
 	if vncResponse(challenge, "password-and-more") != want {
 		t.Fatal("bytes past the eighth changed the response")
 	}
+}
+
+func TestCursorPseudoEncoding(t *testing.T) {
+	sink := &canvas{}
+	clientSide, serverSide := pair(t)
+	s := &server{t: t, conn: serverSide}
+	go s.handshake("008", 1, "", 30, 30)
+	client, err := Connect(clientSide, Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := run(client, sink)
+	s.readRequest()
+
+	// 2x2 cursor at hotspot (1, 1).
+	// Pixel bytes in 32-bit: 4 pixels, 4 bytes each = 16 bytes.
+	// Mask: 2x2 pixels -> (2+7)/8 = 1 byte per scanline -> 2 bytes.
+	cursorPixels := []byte{
+		10, 20, 30, 0, // (0,0)
+		99, 99, 99, 0, // (1,0)
+		88, 88, 88, 0, // (0,1)
+		40, 50, 60, 0, // (1,1)
+	}
+	cursorMask := []byte{0b10000000, 0b01000000}
+	cursorBody := append(cursorPixels, cursorMask...)
+
+	s.write(update(rect(1, 1, 2, 2, encodingCursor, cursorBody...)))
+	s.readRequest()
+
+	sink.mu.Lock()
+	hotX, hotY := sink.cursorHotX, sink.cursorHotY
+	width, height := sink.cursorWidth, sink.cursorHeight
+	bgra := append([]byte(nil), sink.cursorBGRA...)
+	sink.mu.Unlock()
+
+	if hotX != 1 || hotY != 1 || width != 2 || height != 2 {
+		t.Fatalf("cursor = %dx%d at %d,%d; want 2x2 at 1,1", width, height, hotX, hotY)
+	}
+	wantBGRA := []byte{
+		10, 20, 30, 255,
+		0, 0, 0, 0,
+		0, 0, 0, 0,
+		40, 50, 60, 255,
+	}
+	if !bytes.Equal(bgra, wantBGRA) {
+		t.Fatalf("cursor BGRA = %v, want %v", bgra, wantBGRA)
+	}
+
+	// 0x0 cursor hides the cursor
+	s.write(update(rect(0, 0, 0, 0, encodingCursor)))
+	s.readRequest()
+
+	sink.mu.Lock()
+	width, height = sink.cursorWidth, sink.cursorHeight
+	bgra = sink.cursorBGRA
+	sink.mu.Unlock()
+
+	if width != 0 || height != 0 || len(bgra) != 0 {
+		t.Fatalf("empty cursor = %dx%d, bgra len %d; want 0x0 empty", width, height, len(bgra))
+	}
+
+	client.Close()
+	wait(t, done)
 }

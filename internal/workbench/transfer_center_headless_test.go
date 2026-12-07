@@ -148,6 +148,572 @@ func TestTransferCenterPopupRoutesClicksAndFitsSmallWindows(t *testing.T) {
 	}
 }
 
+func TestTransferCenterCompactCardDoesNotStealFocusOrConsumeOutsidePress(t *testing.T) {
+	state, _, _, _ := liveSession(t)
+	populateTransferPreview(state)
+	state.activeSection = sectionTerminal
+	state.transfers.compact = true
+	view, err := headless.Open(state.WindowConfig(app.Config{
+		Title: "Motty", Width: 900, Height: 600, Tree: Tree(),
+		Paint: state.Paint, OnPointer: state.Pointer, OnKey: state.Key, OnScroll: state.Scroll,
+	}), nil, headless.Options{Scale: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer view.Close()
+	if err := view.Wait(300 * time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	terminalID := state.activeTerminalFocusHit()
+	if terminalID.IsZero() || view.Snapshot().Focused != terminalID {
+		t.Fatalf("compact card stole terminal focus: focused=%v terminal=%v", view.Snapshot().Focused, terminalID)
+	}
+	terminal, ok := findSnapshotHit(view.Snapshot(), terminalID)
+	if !ok {
+		t.Fatalf("terminal focus target %v has no hit region", terminalID)
+	}
+	if err := view.Click(terminal.Bounds.X+terminal.Bounds.Width/2, terminal.Bounds.Y+terminal.Bounds.Height/2); err != nil {
+		t.Fatal(err)
+	}
+	if err := view.Wait(100 * time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	if state.transfers.open {
+		t.Fatal("outside press did not dismiss the compact card")
+	}
+	if view.Snapshot().Focused != terminalID {
+		t.Fatalf("outside press did not reach the terminal: focused=%v terminal=%v", view.Snapshot().Focused, terminalID)
+	}
+}
+
+func TestTransferCenterHoverPreviewPreservesFocusAndClickSemantics(t *testing.T) {
+	state, _, _, _ := liveSession(t)
+	populateTransferPreview(state)
+	state.transfers.close()
+	state.activeSection = sectionTerminal
+	view, err := headless.Open(state.WindowConfig(app.Config{
+		Title: "Motty", Width: 900, Height: 600, Tree: Tree(),
+		Paint: state.Paint, OnPointer: state.Pointer, OnKey: state.Key, OnScroll: state.Scroll,
+	}), nil, headless.Options{Scale: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer view.Close()
+	if err := view.Wait(100 * time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	terminalID := state.activeTerminalFocusHit()
+	if terminalID.IsZero() || view.Snapshot().Focused != terminalID {
+		t.Fatalf("fixture did not start with terminal focus: focused=%v terminal=%v", view.Snapshot().Focused, terminalID)
+	}
+	trigger, ok := findSnapshotHit(view.Snapshot(), hitTransferCenter)
+	if !ok || trigger.Hint == "" || trigger.Label == "" {
+		t.Fatalf("transfer trigger lost its accessible name or hint: %+v", trigger)
+	}
+	move := func(hit gfx.Hit) {
+		t.Helper()
+		if err := view.Move(hit.Bounds.X+hit.Bounds.Width/2, hit.Bounds.Y+hit.Bounds.Height/2); err != nil {
+			t.Fatal(err)
+		}
+	}
+	click := func(hit gfx.Hit) {
+		t.Helper()
+		if err := view.Click(hit.Bounds.X+hit.Bounds.Width/2, hit.Bounds.Y+hit.Bounds.Height/2); err != nil {
+			t.Fatal(err)
+		}
+		if err := view.Wait(16 * time.Millisecond); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hover := func() {
+		t.Helper()
+		move(trigger)
+		if err := view.Wait(transferHoverOpenDelay + 100*time.Millisecond); err != nil {
+			t.Fatal(err)
+		}
+		if !state.transfers.hoverOpen || state.transfers.open {
+			t.Fatal("hovering the transfer tool did not open its preview")
+		}
+		if view.Snapshot().Focused != terminalID {
+			t.Fatalf("hover preview stole terminal focus: focused=%v terminal=%v", view.Snapshot().Focused, terminalID)
+		}
+	}
+
+	hover()
+	card, ok := findSnapshotHit(view.Snapshot(), hitTransfersHoverCard)
+	if !ok {
+		t.Fatal("hover preview has no card hit")
+	}
+	move(card)
+	if err := view.Wait(transferHoverCloseDelay + 100*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	if !state.transfers.hoverOpen {
+		t.Fatal("moving from the tool into the card closed the preview")
+	}
+	expand, ok := findSnapshotHit(view.Snapshot(), hitTransfersExpand)
+	if !ok {
+		t.Fatal("hover preview has no details action")
+	}
+	click(expand)
+	if !state.transfers.open || state.transfers.compact || state.transfers.hoverOpen {
+		t.Fatal("details action did not open the full transfer center")
+	}
+	close, ok := findSnapshotHit(view.Snapshot(), hitTransfersClose)
+	if !ok {
+		t.Fatal("full transfer center has no close action")
+	}
+	click(close)
+
+	hover()
+	click(trigger)
+	if !state.transfers.open || state.transfers.compact || state.transfers.hoverOpen {
+		t.Fatal("clicking the tool while previewing toggled the preview closed instead of opening the center")
+	}
+	close, _ = findSnapshotHit(view.Snapshot(), hitTransfersClose)
+	click(close)
+
+	hover()
+	previewClose, ok := findSnapshotHit(view.Snapshot(), hitTransfersClose)
+	if !ok {
+		t.Fatal("hover preview has no close action")
+	}
+	click(previewClose)
+	if state.transfers.open || state.transfers.hoverOpen {
+		t.Fatal("preview close action did not close only the preview")
+	}
+
+	hover()
+	if err := view.Driver().Key(gfx.KeyEscape, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := view.Wait(16 * time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	if state.transfers.hoverOpen {
+		t.Fatal("Escape did not close the hover preview")
+	}
+}
+
+func TestTransferCenterHoverPreviewFollowsToolbarDock(t *testing.T) {
+	for _, test := range []struct {
+		zone   toolbarDockZone
+		side   string
+		width  int
+		height int
+	}{
+		{toolbarDockTop, "top", 900, 700},
+		{toolbarDockSideTop, "right", 900, 700},
+		{toolbarDockSideBottom, "right", 560, 420},
+		{toolbarDockLeftTop, "left", 560, 420},
+		{toolbarDockLeftBottom, "left", 560, 420},
+		{toolbarDockBottom, "bottom", 560, 420},
+		{toolbarDockBottomRight, "bottom", 560, 420},
+	} {
+		t.Run(string(test.zone), func(t *testing.T) {
+			state, _, _, _ := liveSession(t)
+			populateTransferPreview(state)
+			state.transfers.close()
+			state.activeSection = sectionTerminal
+			// Keep the trigger visible even in the narrow fixture, whose bars
+			// otherwise move later actions into their overflow menu.
+			before := gfx.ID{}
+			for _, placed := range state.toolbars.dock {
+				if placed.Zone == test.zone {
+					if spec, ok := toolbarSpecFor(placed.Group, placed.Key); ok {
+						before = spec.id
+						break
+					}
+				}
+			}
+			state.moveToolbarDockTool(hitTransferCenter, test.zone, before, true)
+			size := gfx.Size{Width: float32(test.width), Height: float32(test.height)}
+			view, err := headless.Open(state.WindowConfig(app.Config{
+				Title: "Motty", Width: int(size.Width), Height: int(size.Height), Tree: Tree(),
+				Paint: state.Paint, OnPointer: state.Pointer, OnKey: state.Key, OnScroll: state.Scroll,
+			}), nil, headless.Options{Scale: 1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer view.Close()
+			if err := view.Wait(100 * time.Millisecond); err != nil {
+				t.Fatal(err)
+			}
+			trigger, ok := findSnapshotHit(view.Snapshot(), hitTransferCenter)
+			if !ok {
+				t.Fatalf("transfer tool missing from %s dock", test.zone)
+			}
+			if err := view.Move(trigger.Bounds.X+trigger.Bounds.Width/2, trigger.Bounds.Y+trigger.Bounds.Height/2); err != nil {
+				t.Fatal(err)
+			}
+			if err := view.Wait(transferHoverOpenDelay + 120*time.Millisecond); err != nil {
+				t.Fatal(err)
+			}
+			if !state.transfers.hoverOpen {
+				t.Fatalf("hover preview did not open from %s dock", test.zone)
+			}
+			card := state.transfers.surface
+			area := state.transferCenterArea()
+			writeTransferPreview(t, view, card, fmt.Sprintf("transfer-hover-%s.png", test.zone))
+			if card.Width <= 0 || card.Height <= 0 || card.X < area.X-1 || card.Y < area.Y-1 ||
+				card.X+card.Width > area.X+area.Width+1 || card.Y+card.Height > area.Y+area.Height+1 {
+				t.Fatalf("preview leaves workspace: card=%+v area=%+v", card, area)
+			}
+			switch test.side {
+			case "top":
+				if card.Y < trigger.Bounds.Y+trigger.Bounds.Height {
+					t.Fatalf("top preview is not below its trigger: card=%+v trigger=%+v", card, trigger.Bounds)
+				}
+			case "bottom":
+				if card.Y+card.Height > trigger.Bounds.Y {
+					t.Fatalf("bottom preview is not above its trigger: card=%+v trigger=%+v", card, trigger.Bounds)
+				}
+			case "left":
+				if card.X < trigger.Bounds.X+trigger.Bounds.Width {
+					t.Fatalf("left preview is not right of its trigger: card=%+v trigger=%+v", card, trigger.Bounds)
+				}
+			case "right":
+				if card.X+card.Width > trigger.Bounds.X {
+					t.Fatalf("right preview is not left of its trigger: card=%+v trigger=%+v", card, trigger.Bounds)
+				}
+			}
+			if err := view.Move(card.X+card.Width/2, card.Y+card.Height/2); err != nil {
+				t.Fatal(err)
+			}
+			if err := view.Wait(transferHoverCloseDelay + 80*time.Millisecond); err != nil {
+				t.Fatal(err)
+			}
+			if !state.transfers.hoverOpen {
+				t.Fatalf("preview from %s dock closed while the pointer was inside it", test.zone)
+			}
+		})
+	}
+}
+
+func TestTransferCenterCompactCardExpandsAndFitsSmallWindows(t *testing.T) {
+	for _, size := range []gfx.Size{{Width: 900, Height: 600}, {Width: 560, Height: 420}} {
+		t.Run(fmt.Sprintf("%dx%d", int(size.Width), int(size.Height)), func(t *testing.T) {
+			state := transferPreviewState(t)
+			if state.deck.ActiveWorkspace() == 0 {
+				if _, _, err := state.deck.Create("transfer test"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			state.activeSection = sectionTerminal
+			state.transfers.compact = true
+			view, err := headless.Open(state.WindowConfig(app.Config{
+				Title: "Motty", Width: int(size.Width), Height: int(size.Height), Tree: Tree(),
+				Paint: state.Paint, OnPointer: state.Pointer, OnKey: state.Key, OnScroll: state.Scroll,
+			}), nil, headless.Options{Scale: 1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer view.Close()
+			if err := view.Wait(300 * time.Millisecond); err != nil {
+				t.Fatal(err)
+			}
+			compact := state.transfers.surface
+			area := state.workspacePixelBounds(size)
+			if compact.Width <= 0 || compact.Height <= 0 || compact.Width >= area.Width || compact.Height >= area.Height {
+				t.Fatalf("compact card does not leave room for the terminal: card=%+v area=%+v", compact, area)
+			}
+			if compact.X < area.X || compact.Y < windowBarHeight || compact.X+compact.Width > area.X+area.Width || compact.Y+compact.Height > area.Y+area.Height {
+				t.Fatalf("compact card overlaps the toolbar or leaves the workspace edges: card=%+v area=%+v", compact, area)
+			}
+			if compact.X+compact.Width <= area.X+area.Width/2 || compact.Y >= area.Y+area.Height/2 {
+				t.Fatalf("compact card is not in the terminal area's top-right corner: card=%+v area=%+v", compact, area)
+			}
+			if _, ok := findSnapshotHit(view.Snapshot(), hitTransfersList); ok {
+				t.Fatal("compact card declared the full transfer list")
+			}
+			expand, ok := findSnapshotHit(view.Snapshot(), hitTransfersExpand)
+			if !ok || expand.Role != gfx.RoleButton || expand.Label != state.messages.Transfers.Details || !expand.Focusable {
+				t.Fatalf("compact card lacks an accessible expand button: %+v", expand)
+			}
+			if expand.Bounds.X < compact.X || expand.Bounds.X+expand.Bounds.Width > compact.X+compact.Width ||
+				expand.Bounds.Y < compact.Y || expand.Bounds.Y+expand.Bounds.Height > compact.Y+compact.Height {
+				t.Fatalf("expand button %+v spills out of card %+v", expand.Bounds, compact)
+			}
+			writeTransferPreview(t, view, compact, fmt.Sprintf("transfer-compact-%dx%d.png", int(size.Width), int(size.Height)))
+			if dir := os.Getenv("MOTTY_TRANSFER_SCREENSHOTS"); dir != "" {
+				if err := os.MkdirAll(dir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := view.Screenshot(filepath.Join(dir, fmt.Sprintf("transfer-compact-window-%dx%d.png", int(size.Width), int(size.Height)))); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if size.Width == 900 {
+				if err := view.Click(expand.Bounds.X+expand.Bounds.Width/2, expand.Bounds.Y+expand.Bounds.Height/2); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				for range 64 {
+					if view.Snapshot().Focused == hitTransfersExpand {
+						break
+					}
+					if err := view.Driver().Key(gfx.KeyTab, 0); err != nil {
+						t.Fatal(err)
+					}
+					if err := view.Wait(16 * time.Millisecond); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if view.Snapshot().Focused != hitTransfersExpand {
+					t.Fatal("compact card's expand button is not reachable with Tab")
+				}
+				if err := view.Driver().Key(gfx.KeyEnter, 0); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := view.Wait(300 * time.Millisecond); err != nil {
+				t.Fatal(err)
+			}
+			if !state.transfers.open || state.transfers.compact {
+				t.Fatal("activating the compact card did not expand the transfer center")
+			}
+			if _, ok := findSnapshotHit(view.Snapshot(), hitTransfersList); !ok {
+				t.Fatal("expanded transfer center has no list")
+			}
+			expanded := state.transfers.surface
+			// The taller full panel may be nudged upward to fit the viewport.
+			if compact.Y < expanded.Y-transferCenterGap || compact.Y > expanded.Y+transferCenterGap {
+				t.Fatalf("compact and full centers have different top spacing: compact=%+v expanded=%+v", compact, expanded)
+			}
+			viewport := gfx.Rect{Width: size.Width, Height: size.Height}
+			if expanded.Width <= 0 || expanded.Height <= 0 || expanded.X < viewport.X || expanded.Y < viewport.Y ||
+				expanded.X+expanded.Width > viewport.X+viewport.Width || expanded.Y+expanded.Height > viewport.Y+viewport.Height {
+				t.Fatalf("expanded center outside viewport: card=%+v viewport=%+v", expanded, viewport)
+			}
+			closeButton, ok := findSnapshotHit(view.Snapshot(), hitTransfersClose)
+			if !ok {
+				t.Fatal("expanded transfer center has no close button")
+			}
+			if err := view.Click(closeButton.Bounds.X+closeButton.Bounds.Width/2, closeButton.Bounds.Y+closeButton.Bounds.Height/2); err != nil {
+				t.Fatal(err)
+			}
+			if state.transfers.open || state.transfers.compact {
+				t.Fatal("close button did not reset the transfer center")
+			}
+		})
+	}
+}
+
+func TestTransferCenterCompactCardShowsThreeTasksAndScrolls(t *testing.T) {
+	state := transferPreviewState(t)
+	if state.deck.ActiveWorkspace() == 0 {
+		if _, _, err := state.deck.Create("transfer test"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	state.activeSection = sectionTerminal
+	state.transfers.compact = true
+	view, err := headless.Open(state.WindowConfig(app.Config{
+		Title: "Motty", Width: 900, Height: 600, Tree: Tree(),
+		Paint: state.Paint, OnPointer: state.Pointer, OnKey: state.Key, OnScroll: state.Scroll,
+	}), nil, headless.Options{Scale: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer view.Close()
+	if err := view.Wait(300 * time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	list, ok := findSnapshotHit(view.Snapshot(), hitTransfersCompactList)
+	if !ok || list.Bounds.Width <= 0 || list.Bounds.Height <= 0 {
+		t.Fatalf("compact card has no scrollable task list: %+v", list)
+	}
+	visible := compactRowIDs(view.Snapshot(), state)
+	if len(visible) != compactTransferVisibleRows {
+		t.Fatalf("compact card shows %d tasks, want %d", len(visible), compactTransferVisibleRows)
+	}
+	for index := range compactTransferVisibleRows {
+		id := state.transfers.entries[state.transfers.compactRows[index]].id
+		if !visible[id] {
+			t.Fatalf("task %d is not in the first three rows", id)
+		}
+	}
+	fourth := state.transfers.entries[state.transfers.compactRows[compactTransferVisibleRows]].id
+	if visible[fourth] {
+		t.Fatal("fourth task is visible before scrolling")
+	}
+	if err := view.Scroll(gfx.ScrollEvent{
+		X: list.Bounds.X + list.Bounds.Width/2, Y: list.Bounds.Y + list.Bounds.Height/2,
+		DeltaY: 10000, Precise: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := view.Wait(300 * time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	visible = compactRowIDs(view.Snapshot(), state)
+	if !visible[fourth] {
+		t.Fatal("scrolling did not reveal the fourth task")
+	}
+	if len(visible) != compactTransferVisibleRows {
+		t.Fatalf("scrolled card shows %d tasks, want %d", len(visible), compactTransferVisibleRows)
+	}
+}
+
+func TestTransferCenterCompactCardKeepsHistoryAndShrinksWhenCleared(t *testing.T) {
+	state := transferPreviewState(t)
+	if state.deck.ActiveWorkspace() == 0 {
+		if _, _, err := state.deck.Create("transfer test"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	state.activeSection = sectionTerminal
+	state.transfers.compact = true
+	config := state.WindowConfig(app.Config{
+		Title: "Motty", Width: 900, Height: 600, Tree: Tree(),
+		Paint: state.Paint, OnPointer: state.Pointer, OnKey: state.Key, OnScroll: state.Scroll,
+	})
+	view, err := headless.Open(config, nil, headless.Options{Scale: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := view.Wait(300 * time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	activeCard := state.transfers.surface
+	area := state.workspacePixelBounds(gfx.Size{Width: 900, Height: 600})
+	if activeCard.Width <= 0 || activeCard.Height <= 0 || activeCard.X < area.X || activeCard.Y < windowBarHeight ||
+		activeCard.X+activeCard.Width > area.X+area.Width || activeCard.Y+activeCard.Height > area.Y+area.Height {
+		t.Fatalf("active card outside terminal area: card=%+v area=%+v", activeCard, area)
+	}
+	view.Close()
+
+	for index := range state.transfers.entries {
+		entry := &state.transfers.entries[index]
+		entry.snapshot.State = sftpclient.TransferCompleted
+		entry.snapshot.BytesDone = entry.snapshot.BytesTotal
+		entry.owner = nil
+	}
+	state.describeTransferSummary()
+	if state.transfers.completed != len(state.transfers.entries) || state.transfers.active != 0 {
+		t.Fatalf("completed summary: completed=%d active=%d", state.transfers.completed, state.transfers.active)
+	}
+	view, err = headless.Open(config, nil, headless.Options{Scale: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := view.Wait(300 * time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	card := state.transfers.surface
+	if card.Height != activeCard.Height {
+		t.Fatalf("completion changed the three-row viewport: active=%+v completed=%+v", activeCard, card)
+	}
+	visible := compactRowIDs(view.Snapshot(), state)
+	if len(visible) != compactTransferVisibleRows {
+		t.Fatalf("completed card shows %d tasks, want %d", len(visible), compactTransferVisibleRows)
+	}
+	writeTransferPreview(t, view, card, "transfer-compact-completed.png")
+	view.Close()
+
+	state.transfers.entries = nil
+	state.describeTransferSummary()
+	view, err = headless.Open(config, nil, headless.Options{Scale: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer view.Close()
+	if err := view.Wait(300 * time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	if empty := state.transfers.surface; empty.Height >= card.Height {
+		t.Fatalf("clearing history did not shrink the card: empty=%+v populated=%+v", empty, card)
+	}
+}
+
+func compactRowIDs(snapshot app.Snapshot, state *State) map[int]bool {
+	visible := map[int]bool{}
+	for _, hit := range snapshot.Hits {
+		for index := range state.transfers.entries {
+			entry := &state.transfers.entries[index]
+			if hit.ID == contextID(hitTransfersCompactRow.At(entry.id)) {
+				visible[entry.id] = true
+			}
+		}
+	}
+	return visible
+}
+
+func TestTransferCenterCompactCardReportsTerminalOutcomes(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		states []sftpclient.TransferState
+		want   []string
+	}{
+		{name: "canceled", states: []sftpclient.TransferState{sftpclient.TransferCanceled}, want: []string{"Canceled"}},
+		{name: "interrupted", states: []sftpclient.TransferState{sftpclient.TransferInterrupted}, want: []string{"Interrupted"}},
+		{name: "mixed", states: []sftpclient.TransferState{sftpclient.TransferCompleted, sftpclient.TransferCanceled, sftpclient.TransferInterrupted}, want: []string{"Interrupted", "Canceled", "Completed"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			state := transferPreviewState(t)
+			base := state.transfers.entries[0]
+			state.transfers.entries = state.transfers.entries[:1]
+			for index, phase := range test.states {
+				if index > 0 {
+					base.id++
+					base.snapshot.ID = uint64(base.id)
+					state.transfers.entries = append(state.transfers.entries, base)
+				}
+				entry := &state.transfers.entries[index]
+				entry.snapshot.State = phase
+				entry.owner = nil
+				state.describeTransfer(entry)
+			}
+			state.describeTransferSummary()
+			if state.transfers.active != 0 || state.transfers.ended != len(test.states) {
+				t.Fatalf("terminal summary: active=%d ended=%d want=%d", state.transfers.active, state.transfers.ended, len(test.states))
+			}
+			if state.deck.ActiveWorkspace() == 0 {
+				if _, _, err := state.deck.Create("transfer test"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			state.activeSection = sectionTerminal
+			state.transfers.compact = true
+			view, err := headless.Open(state.WindowConfig(app.Config{
+				Title: "Motty", Width: 900, Height: 600, Tree: Tree(),
+				Paint: state.Paint, OnPointer: state.Pointer, OnKey: state.Key, OnScroll: state.Scroll,
+			}), nil, headless.Options{Scale: 1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer view.Close()
+			if err := view.Wait(300 * time.Millisecond); err != nil {
+				t.Fatal(err)
+			}
+			labels := map[string]string{
+				"Canceled": state.messages.Transfers.Canceled, "Interrupted": state.messages.Transfers.Interrupted,
+				"Completed": state.messages.Transfers.Completed,
+			}
+			counts := map[string]int{}
+			for _, text := range view.Snapshot().Texts {
+				counts[text.Value]++
+			}
+			for _, label := range test.want {
+				if counts[labels[label]] != 1 {
+					t.Fatalf("compact card reports %q %d times, want once", labels[label], counts[labels[label]])
+				}
+			}
+			if counts[state.messages.Transfers.Ended] != 0 {
+				t.Fatalf("terminal outcomes still report generic ended state: %q", state.messages.Transfers.Ended)
+			}
+			if dir := os.Getenv("MOTTY_TRANSFER_SCREENSHOTS"); dir != "" {
+				if err := os.MkdirAll(dir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := view.Screenshot(filepath.Join(dir, "transfer-compact-"+test.name+".png")); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 func extendTransferPreview(state *State, phase sftpclient.TransferState, count int) {
 	start := state.transfers.entries[0].snapshot.QueuedAt
 	for range count {
@@ -327,7 +893,7 @@ func TestTransferCenterNativeBulkRecoveryAndHostSelection(t *testing.T) {
 			if err := view.Wait(250 * time.Millisecond); err != nil {
 				t.Fatal(err)
 			}
-			click(hitTransfersFilter.At(3))
+			click(hitTransfersFilter.At(transferFilterPending))
 			m := state.messages.Transfers
 			clickSnapshotLabel(t, view, gfx.RoleCombobox, m.Hosts)
 			hosts := state.transfers.hosts
@@ -359,7 +925,7 @@ func TestTransferCenterNativeBulkRecoveryAndHostSelection(t *testing.T) {
 			if state.transfers.count != 1 {
 				t.Fatalf("host selection shows %d tasks", state.transfers.count)
 			}
-			for _, id := range []gfx.ID{hitTransfersFilter.At(3), hitTransfersSearch, bulkAction("replace-visible"), bulkAction("resume-visible"), hitTransfersCancelAll, hitTransfersClear} {
+			for _, id := range []gfx.ID{hitTransfersFilter.At(transferFilterPending), hitTransfersSearch, bulkAction("replace-visible"), bulkAction("resume-visible"), hitTransfersCancelAll, hitTransfersClear} {
 				hit, ok := findSnapshotHit(view.Snapshot(), id)
 				box := state.transfers.surface
 				if !ok || hit.Bounds.X < box.X || hit.Bounds.X+hit.Bounds.Width > box.X+box.Width || hit.Bounds.Y < box.Y || hit.Bounds.Y+hit.Bounds.Height > box.Y+box.Height {
@@ -502,8 +1068,8 @@ func TestTransferCenterPreviewAndFilters(t *testing.T) {
 		if tab := hit(hitTransfersFilter.At(group)); tab.Role != gfx.RoleTab || tab.Value != count {
 			t.Fatalf("tab %d: %+v; want count %s", group, tab, count)
 		}
-		if group != transferFilterAll {
-			hit(hitTransfersGroup.At(group))
+		if group != transferFilterAll && len(state.transfers.groups[group].members) == 0 {
+			t.Fatalf("group %d has no members", group)
 		}
 	}
 	writeTransferPreview(t, view, state.transfers.surface, "transfer-center.png")
@@ -732,5 +1298,51 @@ func clickSnapshotLabel(t *testing.T, view *headless.Session, role gfx.Role, lab
 	}
 	if err := view.Click(hit.Bounds.X+hit.Bounds.Width/2, hit.Bounds.Y+hit.Bounds.Height/2); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// The direction picker opens over the transfer center's own surface: the panel
+// declares its body on the panel's layer, so the list takes the layer above it
+// instead of being painted under it (#1936). A row that lies inside the panel
+// must still take the click.
+func TestTransferCenterDirectionMenuOpensAbovePopover(t *testing.T) {
+	state := transferDesignPreview(t)
+	view, err := headless.Open(state.WindowConfig(app.Config{
+		Title: "Motty", Width: 1400, Height: 900, Tree: Tree(), Paint: state.Paint,
+		OnPointer: state.Pointer, OnKey: state.Key, OnScroll: state.Scroll,
+	}), nil, headless.Options{Scale: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer view.Close()
+	if err := view.Wait(200 * time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	clickSnapshotLabel(t, view, gfx.RoleCombobox, state.messages.Transfers.Direction)
+	snapshot := view.Snapshot()
+	option, ok := findSnapshotHitByLabel(snapshot, gfx.RoleOption, state.transferDirectionLabel(transferUpload))
+	if !ok {
+		t.Fatal("the open direction list has no upload row")
+	}
+	// The row the click must reach is the one the panel would paint over.
+	surface := state.transfers.surface
+	if option.Bounds.Y+option.Bounds.Height > surface.Y+surface.Height {
+		t.Fatalf("upload row %+v does not overlap the panel %+v, so it proves nothing", option.Bounds, surface)
+	}
+	panel := uint16(0)
+	for _, text := range snapshot.Texts {
+		if text.Value == state.messages.Transfers.Title {
+			panel = max(panel, text.Layer)
+		}
+	}
+	if panel == 0 {
+		t.Fatal("the transfer center has no painted title")
+	}
+	if option.Layer <= panel {
+		t.Fatalf("the upload row paints on layer %d, not above the panel title on %d", option.Layer, panel)
+	}
+	clickSnapshotLabel(t, view, gfx.RoleOption, state.transferDirectionLabel(transferUpload))
+	if state.transfers.direction != transferUpload {
+		t.Fatalf("direction = %v, want upload", state.transfers.direction)
 	}
 }

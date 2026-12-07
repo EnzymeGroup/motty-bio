@@ -774,3 +774,148 @@ func TestProxyChoiceSwapKeepsBothEndsValid(t *testing.T) {
 		t.Fatalf("targetID after swapping from already-routed jump = %d, want 0 (cleared)", state.proxyEditor.targetID)
 	}
 }
+
+// A route can be set up from nothing: the dialog creates both hosts in place
+// and each lands in the end it was created for.
+func TestProxyDialogCreatesItsHostsInPlace(t *testing.T) {
+	_, options := newWorld(t)
+	state := newTestState(t, options)
+	state.hosts = nil
+	state.Click(hitProxies)
+	state.Click(hitProxyAdd)
+	if state.modal != modalNewProxy {
+		t.Fatalf("empty routes page did not open the dialog: modal=%d", state.modal)
+	}
+	create := func(button gfx.ID, label, address string) {
+		t.Helper()
+		state.Click(button)
+		if state.modal != modalNewHost {
+			t.Fatalf("new host form not open: modal=%d", state.modal)
+		}
+		state.editor.label.Insert(label)
+		state.editor.address.Insert(address)
+		state.Click(hitDialogSubmit)
+		if state.modal != modalNewProxy || state.dialogError != "" {
+			t.Fatalf("did not return to the route dialog: modal=%d error=%q", state.modal, state.dialogError)
+		}
+	}
+	create(hitProxyDialogNewJump, "Bastion", "bastion.example.com")
+	create(hitProxyDialogNewTarget, "Inner", "inner.example.com")
+	editor := &state.proxyEditor
+	jump, _ := state.hostByID(editor.jumpID)
+	target, _ := state.hostByID(editor.targetID)
+	if jump.Label != "Bastion" || target.Label != "Inner" || editor.jumpChoice != editor.jumpID || editor.targetChoice != editor.targetID {
+		t.Fatalf("adopted jump=%q target=%q", jump.Label, target.Label)
+	}
+	state.Click(hitProxyDialogSubmit)
+	if state.modal != modalNone || len(state.proxies) != 1 {
+		t.Fatalf("route not saved: modal=%d routes=%+v error=%q", state.modal, state.proxies, state.proxyDialogError)
+	}
+}
+
+// Cancelling the host form leaves the route dialog and what it held as it was.
+func TestProxyDialogHostFormCancelReturnsToDialog(t *testing.T) {
+	_, options := newWorld(t)
+	state := newTestState(t, options)
+	state.Click(hitProxies)
+	state.Click(hitProxyAdd)
+	target, jump := state.proxyEditor.targetID, state.proxyEditor.jumpID
+	hosts := len(state.hosts)
+	state.Click(hitProxyDialogNewJump)
+	state.Click(hitDialogCancel)
+	if state.modal != modalNewProxy || len(state.hosts) != hosts || state.proxyEditor.targetID != target || state.proxyEditor.jumpID != jump {
+		t.Fatalf("modal=%d hosts=%d editor=%+v", state.modal, len(state.hosts), state.proxyEditor)
+	}
+}
+
+// TestJumpRouteHostPickersShowAndFilterByGroup verifies that both the target
+// and jump host pickers paint each host's group alongside its label and allow
+// filtering by group so hosts sharing a name across groups can be told apart.
+func TestJumpRouteHostPickersShowAndFilterByGroup(t *testing.T) {
+	state := newTestState(t, testOptions(t))
+	hostA := Host{
+		ID:       state.nextHostID,
+		Label:    "A1-14",
+		Group:    "GroupA",
+		Address:  "10.1.0.14",
+		User:     "root",
+		Port:     22,
+		Protocol: protocolSSH,
+	}
+	state.nextHostID++
+	hostB := Host{
+		ID:       state.nextHostID,
+		Label:    "A1-14",
+		Group:    "GroupB",
+		Address:  "10.2.0.14",
+		User:     "root",
+		Port:     22,
+		Protocol: protocolSSH,
+	}
+	state.nextHostID++
+	state.hosts = append(state.hosts, hostA, hostB)
+	state.indexHosts()
+
+	if opt := state.hostPickerOption(hostA.ID); opt.Label != "A1-14" || opt.Detail != "GroupA · 10.1.0.14" {
+		t.Fatalf("hostPickerOption(hostA) = %+v", opt)
+	}
+	ungrouped := state.hosts[0]
+	ungrouped.Group = ""
+	state.hosts[0] = ungrouped
+	state.indexHosts()
+	if opt := state.hostPickerOption(ungrouped.ID); opt.Detail != ungrouped.Address {
+		t.Fatalf("an ungrouped host is described as %+v, want its address", opt)
+	}
+
+	state.Click(hitProxies)
+	state.Click(hitProxyAdd)
+	if state.modal != modalNewProxy {
+		t.Fatalf("proxy dialog = %d", state.modal)
+	}
+
+	// Target host picker shows both groups when filtering by the shared host name,
+	// and narrowing by group picks the exact host in GroupA.
+	clickPageLabel(t, state, gfx.RoleCombobox, state.messages.ProxyFieldTarget)
+	pageComboboxType(t, state, state.messages.ProxyFieldTarget, "A1-14")
+	_, texts := paintedTexts(state)
+	if !contains(texts, "GroupA") || !contains(texts, "GroupB") {
+		t.Fatalf("target picker texts = %v, want both GroupA and GroupB", texts)
+	}
+	targetInput := pageComboboxID(t, state, state.messages.ProxyFieldTarget)
+	windowKeyRoutes(state, gfx.KeyEvent{Key: gfx.KeyEscape, Target: targetInput})
+	clickPageLabel(t, state, gfx.RoleCombobox, state.messages.ProxyFieldTarget)
+	pageComboboxType(t, state, state.messages.ProxyFieldTarget, "GroupA")
+	if result := windowKeyRoutes(state, gfx.KeyEvent{Key: gfx.KeyEnter, Target: targetInput}); !result.Handled {
+		t.Fatalf("Enter on target picker not handled: %+v", result)
+	}
+	_, texts = paintedTexts(state)
+	if state.proxyEditor.targetID != hostA.ID {
+		t.Fatalf("targetID = %d, want hostA %d", state.proxyEditor.targetID, hostA.ID)
+	}
+	if !contains(texts, "GroupA") {
+		t.Fatalf("closed target combobox texts = %v, want selected GroupA detail", texts)
+	}
+
+	// Jump host picker shows both groups when filtering by the shared host name,
+	// and narrowing by group picks the exact host in GroupB.
+	clickPageLabel(t, state, gfx.RoleCombobox, state.messages.ProxyFieldJump)
+	pageComboboxType(t, state, state.messages.ProxyFieldJump, "A1-14")
+	_, texts = paintedTexts(state)
+	if !contains(texts, "GroupA") || !contains(texts, "GroupB") {
+		t.Fatalf("jump picker texts = %v, want both GroupA and GroupB", texts)
+	}
+	jumpInput := pageComboboxID(t, state, state.messages.ProxyFieldJump)
+	windowKeyRoutes(state, gfx.KeyEvent{Key: gfx.KeyEscape, Target: jumpInput})
+	clickPageLabel(t, state, gfx.RoleCombobox, state.messages.ProxyFieldJump)
+	pageComboboxType(t, state, state.messages.ProxyFieldJump, "GroupB")
+	if result := windowKeyRoutes(state, gfx.KeyEvent{Key: gfx.KeyEnter, Target: jumpInput}); !result.Handled {
+		t.Fatalf("Enter on jump picker not handled: %+v", result)
+	}
+	_, texts = paintedTexts(state)
+	if state.proxyEditor.jumpID != hostB.ID {
+		t.Fatalf("jumpID = %d, want hostB %d", state.proxyEditor.jumpID, hostB.ID)
+	}
+	if !contains(texts, "GroupB") {
+		t.Fatalf("closed jump combobox texts = %v, want selected GroupB detail", texts)
+	}
+}

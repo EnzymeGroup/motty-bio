@@ -1,6 +1,8 @@
 package workbench
 
 import (
+	"cmp"
+	"slices"
 	"strings"
 
 	"github.com/vivaui/viva/components"
@@ -62,6 +64,10 @@ type notePageUI struct {
 	libraryWasDragging bool
 	sideWasDragging    bool
 	panelWasDragging   bool
+	// panelLeft is the side panel was laid out for: the splitter's position
+	// measures from the window's left, so a move to the other side starts it
+	// again from the saved width.
+	panelLeft bool
 	// afterLayout reads the splitters back after the page laid them out.
 	afterLayout func(*ui.DrawContext)
 }
@@ -170,13 +176,15 @@ func (n *notesUI) noteTreeKey(i int) int {
 		return 0
 	}
 	e := rows[i]
-	if e.folder {
-		return 1<<20 + n.view.folderTokens[e.id]
-	}
+	// Viva keys are nonnegative. Reserve zero for the inline creation row,
+	// and use distinct keys for notes and folders that have the same token.
 	if e.id == "" {
-		return -2
+		return 0
 	}
-	return n.view.noteTokens[e.id]
+	if e.folder {
+		return 2*n.view.folderTokens[e.id] + 2
+	}
+	return 2*n.view.noteTokens[e.id] + 1
 }
 
 func (s *State) noteTreeNode(n *notesUI, i int) ui.TreeNode {
@@ -219,7 +227,7 @@ func (s *State) declareNoteTreeRow(n *notesUI, i int) {
 	if e.id == "" || e.id == n.view.inlineID {
 		// New items and existing items being renamed share the same field.
 		p.inline.Bind(&n.view.inline)
-		field := ui.TextFieldID(c, hitNoteInline, &p.inline, s.noteText("Name", "名称"), s.noteText("Name", "名称")).
+		field := ui.TextField(c, &p.inline, s.noteText("Name", "名称"), s.noteText("Name", "名称"), ui.WithID(hitNoteInline)).
 			FillWidth().Height(noteTreeRowHeight-4).MarginSides(0, 4, 2, 0)
 		if n.view.focus == hitNoteInline {
 			c.Canvas().RequestFocus(hitNoteInline)
@@ -285,6 +293,10 @@ func (s *State) noteTreeRows(n *notesUI, side bool) {
 	sc := &v.treeScratch
 	sc.reset()
 	matches, parents := sc.matches, sc.parents
+	folderByID := sc.folderByID
+	for _, f := range s.notes.folders {
+		folderByID[f.ID] = f
+	}
 	host := ""
 	if side {
 		if session, ok := s.sessionByIDPointer(s.activeSessionID); ok {
@@ -303,29 +315,47 @@ func (s *State) noteTreeRows(n *notesUI, side bool) {
 			continue
 		}
 		matches[note.ID] = true
-		seen := sc.seen
-		for parent := note.Folder; parent != "" && !seen[parent]; {
-			seen[parent] = true
-			parents[parent] = true
-			f, ok := s.noteFolder(parent)
-			if !ok {
-				break
+		if query != "" {
+			seen := sc.seen
+			for parent := note.Folder; parent != "" && !seen[parent]; {
+				seen[parent] = true
+				parents[parent] = true
+				f, ok := folderByID[parent]
+				if !ok {
+					break
+				}
+				parent = f.Parent
 			}
-			parent = f.Parent
+			clear(seen)
 		}
-		clear(seen)
 	}
 	folders := append(sc.folders, s.notes.folders...)
 	stableSortNoteFolders(folders)
 	sc.folders = folders
 	stableSortNotes(notes)
 	sc.notes = notes
+	folderChildren := sc.folderChildren
+	for i, f := range folders {
+		folderChildren[f.Parent] = append(folderChildren[f.Parent], i)
+	}
+	folderNotes := sc.folderNotes
+	for i, note := range notes {
+		if !matches[note.ID] {
+			continue
+		}
+		actual := note.Folder
+		if _, ok := folderByID[actual]; !ok {
+			actual = ""
+		}
+		folderNotes[actual] = append(folderNotes[actual], i)
+	}
 	seen := sc.walked
 	rows := sc.rows
 	var walk func(string, int)
 	walk = func(parent string, depth int) {
-		for _, f := range folders {
-			if f.Parent != parent || seen[f.ID] {
+		for _, idx := range folderChildren[parent] {
+			f := folders[idx]
+			if seen[f.ID] {
 				continue
 			}
 			if query != "" && !parents[f.ID] {
@@ -340,17 +370,8 @@ func (s *State) noteTreeRows(n *notesUI, side bool) {
 		if !side && v.inlineNew && v.inlineParent == parent {
 			rows = append(rows, noteTreeEntry{folder: true, depth: depth})
 		}
-		for _, note := range notes {
-			if !matches[note.ID] {
-				continue
-			}
-			actual := note.Folder
-			if _, ok := s.noteFolder(actual); !ok {
-				actual = ""
-			}
-			if actual != parent {
-				continue
-			}
+		for _, idx := range folderNotes[parent] {
+			note := notes[idx]
 			label := note.Title
 			if strings.TrimSpace(label) == "" {
 				label = s.noteText("Untitled", "无标题")
@@ -363,29 +384,21 @@ func (s *State) noteTreeRows(n *notesUI, side bool) {
 }
 
 func stableSortNoteFolders(folders []savedNoteFolder) {
-	for i := 1; i < len(folders); i++ {
-		for j := i; j > 0 && folders[j].Order < folders[j-1].Order; j-- {
-			folders[j], folders[j-1] = folders[j-1], folders[j]
-		}
-	}
+	slices.SortStableFunc(folders, func(a, b savedNoteFolder) int {
+		return cmp.Compare(a.Order, b.Order)
+	})
 }
 
 func stableSortNotes(notes []savedNote) {
-	for i := 1; i < len(notes); i++ {
-		for j := i; j > 0; j-- {
-			a, b := notes[j], notes[j-1]
-			less := false
-			if a.Pinned != b.Pinned {
-				less = a.Pinned
-			} else {
-				less = a.Order < b.Order
+	slices.SortStableFunc(notes, func(a, b savedNote) int {
+		if a.Pinned != b.Pinned {
+			if a.Pinned {
+				return -1
 			}
-			if !less {
-				break
-			}
-			notes[j], notes[j-1] = notes[j-1], notes[j]
+			return 1
 		}
-	}
+		return cmp.Compare(a.Order, b.Order)
+	})
 }
 
 // noteTreeChanges applies what the user did to the declared tree: a chosen row,
@@ -618,7 +631,7 @@ func (s *State) declareNoteLibrary(c ui.C, n *notesUI, width float32) {
 		FillWidth().Height(36).MarginSides(8, 8, 0, 8).Hit(hitNoteAdd, s.noteText("New note", "新建笔记"))
 	if v.searchOpen {
 		p.query.Bind(&n.query)
-		field := ui.TextFieldID(c, hitNoteSearch, &p.query, s.noteText("Search title, body and tags", "搜索标题、正文和标签"), s.noteText("Search title, body and tags", "搜索标题、正文和标签")).
+		field := ui.TextField(c, &p.query, s.noteText("Search title, body and tags", "搜索标题、正文和标签"), s.noteText("Search title, body and tags", "搜索标题、正文和标签"), ui.WithID(hitNoteSearch)).
 			Height(30).FillWidth().MarginSides(8, 8, 0, 8)
 		if field.Changed() {
 			s.noteSearchChanged(n)
@@ -674,7 +687,7 @@ func (s *State) noteIconButton(c ui.C, id gfx.ID, icon gfx.Icon, hint string, si
 	button := ui.ButtonBase(c, hint).Radius(radius.control).Size(size, size).Shrink(0).
 		Hover(ui.Look{}.Background(withAlpha(pal.surfaceHot, 0.7)).Color(pal.text)).
 		Pressed(ui.Look{}.Background(pal.surfaceHot).Color(pal.text)).
-		Focus(ui.Look{}.Ring(1.5, withAlpha(pal.accent, 0.5))).Hit(id, hint)
+		Focus(ui.Look{}.Ring(1.5, withAlpha(pal.focus, 0.5))).Hit(id, hint)
 	button.Children(func() {
 		ui.Icon(c, icon).Color(pal.muted).StateFrom(button).
 			Hover(ui.Look{}.Color(pal.text)).Pressed(ui.Look{}.Color(pal.text))
@@ -684,7 +697,6 @@ func (s *State) noteIconButton(c ui.C, id gfx.ID, icon gfx.Icon, hint string, si
 
 // declareNoteEditor declares the note's own side of the card.
 func (s *State) declareNoteEditor(c ui.C, n *notesUI, width float32, window bool) {
-	v := &n.view
 	n.sourceBounds, n.previewBounds = gfx.Rect{}, gfx.Rect{}
 	n.view.documentBounds = gfx.Rect{Width: width}
 	if window {
@@ -712,13 +724,18 @@ func (s *State) declareNoteEditor(c ui.C, n *notesUI, width float32, window bool
 	}
 	s.declareNoteEditorHeader(c, n, width, false)
 	s.declareNoteEditorBody(c, n, width, false)
-	_ = v
+	// A new note asks for its title once the field is declared, so the next
+	// keystroke names it instead of staying on the button that created it.
+	if focus := n.view.focus; focus == hitNoteTitle || focus == hitNoteBody {
+		c.Canvas().RequestFocusOnce(focus)
+		n.view.focus = gfx.ID{}
+	}
 }
 
 // declareNoteEditorHeader declares the title, the actions and the mode switch
 // over the note.
 func (s *State) declareNoteEditorHeader(c ui.C, n *notesUI, width float32, window bool) {
-	p, v := &n.page, &n.view
+	p := &n.page
 	hasImages := len(noteImageURLs(n.body.String())) > 0
 	actionsWidth := float32(198)
 	if hasImages {
@@ -735,7 +752,7 @@ func (s *State) declareNoteEditorHeader(c ui.C, n *notesUI, width float32, windo
 	}
 	title := func() {
 		p.title.Bind(&n.title)
-		field := ui.TextFieldID(c, hitNoteTitle, &p.title, s.noteText("Title", "标题"), s.noteText("Untitled", "无标题")).
+		field := ui.TextField(c, &p.title, s.noteText("Title", "标题"), s.noteText("Untitled", "无标题"), ui.WithID(hitNoteTitle)).
 			Height(28).FontSize(16).Grow(1)
 		if stacked {
 			field.MarginSides(0, 0, 0, 6)
@@ -755,20 +772,7 @@ func (s *State) declareNoteEditorHeader(c ui.C, n *notesUI, width float32, windo
 			if hasImages {
 				s.declareNoteToolbarButton(c, hitNoteLoadImages, s.noteText("Load images", "加载图片"), icons.Image, false)
 			}
-			modes := &p.modes
-			modes.Reset()
-			choices := [...]struct {
-				mode noteMode
-				icon gfx.Icon
-			}{{noteSource, icons.CodeXml}, {noteSplit, icons.Columns2}, {notePreview, icons.Eye}}
-			tokens := [...]int{0, 2, 1} // source, split, preview
-			for i, choice := range choices {
-				modes.Item(hitNoteModes.At(tokens[i]), s.noteModeLabel(choice.mode)).Icon(choice.icon).IconOnly().Outline()
-				if v.mode == choice.mode {
-					modes.Selected(i)
-				}
-			}
-			modes.View(c, s.noteText("View mode", "查看模式")).Size(96, 28).Shrink(0)
+			s.declareNoteModeSwitch(c, n)
 		})
 	}
 	ui.Column(c).FillWidth().Children(func() {
@@ -791,6 +795,26 @@ func (s *State) declareNoteEditorHeader(c ui.C, n *notesUI, width float32, windo
 			})
 		}
 	})
+}
+
+// declareNoteModeSwitch declares the source, split and preview choices of one
+// note view, selected from the view's own mode.
+func (s *State) declareNoteModeSwitch(c ui.C, n *notesUI) {
+	p, v := &n.page, &n.view
+	modes := &p.modes
+	modes.Reset()
+	choices := [...]struct {
+		mode noteMode
+		icon gfx.Icon
+	}{{noteSource, icons.CodeXml}, {noteSplit, icons.Columns2}, {notePreview, icons.Eye}}
+	tokens := [...]int{0, 2, 1} // source, split, preview
+	for i, choice := range choices {
+		modes.Item(hitNoteModes.At(tokens[i]), s.noteModeLabel(choice.mode)).Icon(choice.icon).IconOnly().Outline()
+		if v.mode == choice.mode {
+			modes.Selected(i)
+		}
+	}
+	modes.View(c, s.noteText("View mode", "查看模式")).Size(96, 28).Shrink(0)
 }
 
 // declareNoteEditorBody declares the tags line, the formatting bar, the notes
@@ -865,9 +889,22 @@ func (s *State) declareNoteEditorBody(c ui.C, n *notesUI, width float32, window 
 // declareNoteFormatting declares the Markdown formatting buttons and the
 // updated status beside them.
 func (s *State) declareNoteFormatting(c ui.C, n *notesUI, width float32, window bool) {
+	s.declareNoteFormattingIn(c, n, width, window, false)
+}
+
+// declareNoteFormattingFlow declares the same formatting actions in a wrapping
+// flow, for the panel beside the terminals where one row is too narrow.
+func (s *State) declareNoteFormattingFlow(c ui.C, n *notesUI) {
+	s.declareNoteFormattingIn(c, n, 0, false, true)
+}
+
+func (s *State) declareNoteFormattingIn(c ui.C, n *notesUI, width float32, window, flow bool) {
 	formatTop, formatRight, formatLeft := float32(5), float32(16), float32(18)
 	if window {
 		formatTop, formatRight, formatLeft = 0, 0, 0
+	}
+	if flow {
+		formatTop, formatRight, formatLeft = 4, 0, 0
 	}
 	status := s.noteUpdatedLabel()
 	if linked, ok := s.noteLinkStatus(n.selected, func(text string) float32 { return c.Canvas().TextWidth(text, 11) }, width-40); ok {
@@ -885,8 +922,14 @@ func (s *State) declareNoteFormatting(c ui.C, n *notesUI, width float32, window 
 		}
 	}
 	statusWidth := c.Canvas().TextWidth(status, 11)
-	showStatus := width-formatLeft-formatRight-tools >= statusWidth+24
-	ui.Row(c).Height(26).MarginSides(formatTop, formatRight, 0, formatLeft).Gap(4).Items(ui.Center).Children(func() {
+	showStatus := !flow && width-formatLeft-formatRight-tools >= statusWidth+24
+	var row ui.Box
+	if flow {
+		row = ui.Flow(c).Gap(4).LineGap(4).FillWidth()
+	} else {
+		row = ui.Row(c).Height(26)
+	}
+	row.MarginSides(formatTop, formatRight, 0, formatLeft).Items(ui.Center).Children(func() {
 		for i, label := range noteFormatLabels {
 			icon := noteFormatIcon(i)
 			name := s.noteFormatName(i)
@@ -894,7 +937,7 @@ func (s *State) declareNoteFormatting(c ui.C, n *notesUI, width float32, window 
 			if len(icon.Commands) > 0 {
 				button = s.noteIconButton(c, hitNoteFormats.At(i), icon, name, 26, false)
 			} else {
-				button = ui.Button(c, label).Ghost().Size(28, 26).Hit(hitNoteFormats.At(i), label)
+				button = ui.Button(c, label).Ghost().Size(28, 26).Shrink(0).Hit(hitNoteFormats.At(i), label)
 			}
 			button.Tooltip(name)
 		}
@@ -942,12 +985,13 @@ func (s *State) notePreviewLayoutHeight(c ui.C, n *notesUI, width float32) {
 // content height.
 func (s *State) notePreviewLayout(canvas *gfx.Canvas, n *notesUI, width float32) {
 	source := n.body.String()
+	declared := width
 	width = max(1, width-12)
 	cache := &n.previewLayout
 	if !cache.ready || cache.source != source || cache.width != width || cache.face != s.terminalFontFace || cache.main != s.fonts.main || cache.bold != s.fonts.bold {
 		n.doc.Parse(source)
 		height := n.rendered.Layout(canvas, noteMarkdownStyle(s), &n.doc, width)
-		*cache = notePreviewLayout{ready: true, source: source, width: width, face: s.terminalFontFace, main: s.fonts.main, bold: s.fonts.bold, height: height}
+		*cache = notePreviewLayout{ready: true, source: source, width: width, declared: declared, face: s.terminalFontFace, main: s.fonts.main, bold: s.fonts.bold, height: height}
 	}
 	images := float32(0)
 	if n.imageSource == source {
@@ -970,8 +1014,22 @@ func (s *State) drawNotePreview(d *ui.DrawContext, n *notesUI) {
 		n.previewScroll = st.Offset
 		n.page.previewContent = st.Content
 	}
+	s.notePreviewFresh(d.Canvas, n)
 	s.paintNotePreviewAt(d.Canvas, d.Rect, viewport, n)
 	s.syncNoteScroll(d.Canvas, n)
+}
+
+// notePreviewFresh lays the preview out again when the note's text changed
+// after the page laid it out. A narrow card declares the library drawer after
+// the editor, so choosing a note there replaces the text in the middle of the
+// declaration that measured it; the draw that follows must paint a layout of
+// the text it shows, not the previous note's layout with the new note's text.
+func (s *State) notePreviewFresh(canvas *gfx.Canvas, n *notesUI) {
+	cache := &n.previewLayout
+	if !cache.ready || cache.source == n.body.String() {
+		return
+	}
+	s.notePreviewLayout(canvas, n, cache.declared)
 }
 
 // noteMarkdownStyle is the style the preview lays out with.

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -150,6 +151,15 @@ func fileDesktopState(t *testing.T, remote desktop.Session, clipboard bool, opti
 	}
 	if options.SetClipboardFiles != nil {
 		state.options.SetClipboardFiles = options.SetClipboardFiles
+	}
+	if options.SetClipboardText != nil {
+		state.options.SetClipboardText = options.SetClipboardText
+	}
+	if options.SetClipboardFilePromises != nil {
+		state.options.SetClipboardFilePromises = options.SetClipboardFilePromises
+	}
+	if options.ClipboardFilePromises != nil {
+		state.options.ClipboardFilePromises = options.ClipboardFilePromises
 	}
 	state.connectionReconnect = reconnectOff
 	state.dialDesktop = func(ctx context.Context, request desktopRequest) (desktop.Session, error) {
@@ -458,18 +468,32 @@ func TestPastingCopiedFilesPressesPasteOnTheRemoteAfterTheOffer(t *testing.T) {
 	}
 }
 
-func TestPastingTextStillTypesIt(t *testing.T) {
+func TestPastingTextUsesClipboardWhenSharedAndTypesWhenOff(t *testing.T) {
 	remote := newFileDesktop()
 	state, session := fileDesktopState(t, remote, true, Options{
 		ClipboardText: func() (string, error) { return "some text", nil },
 	})
 	state.desktopText(session.ID, pasteEvent(app.TextPaste, "some text"))
-	if typed := remote.typedTexts(); len(typed) != 1 || typed[0] != "some text" {
-		t.Fatalf("typed %v", typed)
+	if texts := remote.sentTexts(); len(texts) != 1 || texts[0] != "some text" {
+		t.Fatalf("clipboard texts = %v, want [some text]", texts)
 	}
+	if !remote.pasted() || len(remote.typedTexts()) != 0 {
+		t.Fatalf("expected remote Ctrl+V paste without typing, keys=%v typed=%v", remote.keys, remote.typedTexts())
+	}
+	before := len(remote.keys)
 	state.desktopText(session.ID, pasteEvent(app.TextPasteNoText, ""))
-	if remote.pasted() || len(remote.offered()) != 0 {
-		t.Fatal("an empty clipboard pasted files")
+	if len(remote.keys) != before || len(remote.offered()) != 0 {
+		t.Fatal("an empty clipboard pasted files or pressed keys")
+	}
+
+	// With clipboard sharing disabled, pasting text still types it.
+	noClip := newFileDesktop()
+	noClipState, noClipSession := fileDesktopState(t, noClip, false, Options{
+		ClipboardText: func() (string, error) { return "typed text", nil },
+	})
+	noClipState.desktopText(noClipSession.ID, pasteEvent(app.TextPaste, "typed text"))
+	if typed := noClip.typedTexts(); len(typed) != 1 || typed[0] != "typed text" {
+		t.Fatalf("typed %v, want [typed text]", typed)
 	}
 }
 
@@ -504,14 +528,17 @@ func TestDroppedFilesStayTheRemoteClipboardUntilSomethingNewIsCopied(t *testing.
 		t.Fatalf("the dropped files were not pasted (typed %v)", remote.typedTexts())
 	}
 
-	// Copying something new is what the user wants next: the text is typed, and
-	// the dropped files are no longer what a paste means.
+	// Copying something new is what the user wants next: the text replaces the
+	// dropped files on the remote clipboard and is pasted via Ctrl+V.
 	staleFiles = nil
 	clipboardText = "a new copy"
 	before := len(remote.keys)
 	state.desktopText(session.ID, pasteEvent(app.TextPaste, clipboardText))
-	if typed := remote.typedTexts(); len(typed) != 1 || typed[0] != clipboardText || len(remote.keys) != before {
-		t.Fatalf("a new copy was not pasted as text: typed %v", typed)
+	if texts := remote.sentTexts(); len(texts) != 1 || texts[0] != clipboardText {
+		t.Fatalf("a new copy was not offered to remote clipboard: %v", texts)
+	}
+	if !remote.pasted() || len(remote.keys) != before+4 || len(remote.typedTexts()) != 0 {
+		t.Fatalf("a new copy was not pasted via remote Ctrl+V: keys=%v typed=%v", remote.keys[before:], remote.typedTexts())
 	}
 	if session.desk.files.dropped {
 		t.Fatal("the drop is still the remote clipboard after something new was copied")
@@ -627,5 +654,395 @@ func TestAFailedRemoteFileCopyIsShown(t *testing.T) {
 	state.pumpDesktop(session)
 	if !strings.Contains(state.status, "read failed") {
 		t.Fatalf("status = %q", state.status)
+	}
+}
+
+// promisingDesktop is a desktop whose protocol leaves the remote clipboard's
+// files on the server until a paste reads them: it hands out a list, reads
+// ranges as they are asked for, and records what happened to the list.
+type promisingDesktop struct {
+	*fileDesktop
+	mu        sync.Mutex
+	list      desktop.ClipboardFileList
+	hasList   bool
+	data      map[int][]byte
+	reads     []promiseRead
+	released  []uint64
+	downloads []uint64
+	text      string
+	hasText   bool
+}
+
+func (s *promisingDesktop) RemoteClipboard() (string, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	text, ok := s.text, s.hasText
+	s.hasText = false
+	return text, ok
+}
+
+type promiseRead struct {
+	version uint64
+	index   int
+	offset  int64
+	length  int
+}
+
+func newPromisingDesktop() *promisingDesktop {
+	return &promisingDesktop{fileDesktop: newFileDesktop()}
+}
+
+func (s *promisingDesktop) RemoteFileList() (desktop.ClipboardFileList, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.hasList {
+		return desktop.ClipboardFileList{}, false
+	}
+	list := s.list
+	s.hasList = false
+	return list, true
+}
+
+func (s *promisingDesktop) ReadRemoteFile(version uint64, index int, offset int64, length int) ([]byte, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.reads = append(s.reads, promiseRead{version: version, index: index, offset: offset, length: length})
+	body := s.data[index]
+	if offset >= int64(len(body)) {
+		return nil, nil
+	}
+	end := offset + int64(length)
+	if end > int64(len(body)) {
+		end = int64(len(body))
+	}
+	return append([]byte(nil), body[offset:end]...), nil
+}
+
+func (s *promisingDesktop) ReleaseRemoteFileList(version uint64) {
+	s.mu.Lock()
+	s.released = append(s.released, version)
+	s.mu.Unlock()
+}
+
+func (s *promisingDesktop) DownloadRemoteFileList(version uint64) error {
+	s.mu.Lock()
+	s.downloads = append(s.downloads, version)
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *promisingDesktop) promisedReads() []promiseRead {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]promiseRead(nil), s.reads...)
+}
+
+func (s *promisingDesktop) releasedVersions() []uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]uint64(nil), s.released...)
+}
+
+func (s *promisingDesktop) downloadedVersions() []uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]uint64(nil), s.downloads...)
+}
+
+// TestRemoteFilesArePromisedAndReadWhenPasted is the point of the deferred
+// transfer: the remote's list goes on the local clipboard as a promise, no file
+// is downloaded, and reading a promised file goes back to the server.
+func TestRemoteFilesArePromisedAndReadWhenPasted(t *testing.T) {
+	remote := newPromisingDesktop()
+	remote.list = desktop.ClipboardFileList{Version: 7, Files: []desktop.FileListing{
+		{Name: "big.bin", Size: 10},
+		{Name: "folder", Dir: true},
+		{Name: `folder\inner.txt`, Size: 3},
+	}}
+	remote.data = map[int][]byte{0: []byte("0123456789"), 2: []byte("abc")}
+	remote.hasList = true
+	var promises []app.FilePromise
+	var released func()
+	var put [][]string
+	state, session := fileDesktopState(t, remote, true, Options{
+		ClipboardFilePromises: func() bool { return true },
+		SetClipboardFilePromises: func(files []app.FilePromise, onReleased func()) error {
+			promises, released = files, onReleased
+			return nil
+		},
+		SetClipboardFiles: func(paths []string) error {
+			put = append(put, paths)
+			return nil
+		},
+	})
+	state.pumpDesktop(session)
+	if len(promises) != 2 || promises[0].Name != "big.bin" || !promises[1].Directory {
+		t.Fatalf("promised %+v", promises)
+	}
+	if len(put) != 0 {
+		t.Fatalf("the files were downloaded to %v", put)
+	}
+	if len(remote.promisedReads()) != 0 {
+		t.Fatalf("a file was read before a paste: %+v", remote.promisedReads())
+	}
+
+	reader, err := promises[0].Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := make([]byte, 4)
+	n, err := reader.Read(body)
+	if err != nil || string(body[:n]) != "0123" {
+		t.Fatalf("the promised file reads %q, %v", body[:n], err)
+	}
+	reader.Close()
+	reads := remote.promisedReads()
+	if len(reads) != 1 || reads[0].version != 7 || reads[0].index != 0 || reads[0].offset != 0 {
+		t.Fatalf("the read asked for %+v", reads)
+	}
+	// The clipboard no longer holds the promise: the server's data is let go.
+	released()
+	state.pumpDesktop(session)
+	if got := remote.releasedVersions(); len(got) != 1 || got[0] != 7 {
+		t.Fatalf("released %v, want the list's version", got)
+	}
+}
+
+// TestAPromiseThePlatformRefusesIsDownloaded keeps the files reachable when the
+// clipboard cannot describe the tree: the list is read into a staging directory
+// as before.
+func TestAPromiseThePlatformRefusesIsDownloaded(t *testing.T) {
+	remote := newPromisingDesktop()
+	remote.list = desktop.ClipboardFileList{Version: 3, Files: []desktop.FileListing{{Name: "a.txt", Size: 3}}}
+	remote.hasList = true
+	paths := copiedFiles(t, "a.txt")
+	remote.received = append(remote.received, desktop.ReceivedFiles{Paths: paths, Files: 1, Bytes: 3})
+	var put [][]string
+	state, session := fileDesktopState(t, remote, true, Options{
+		ClipboardFilePromises: func() bool { return true },
+		SetClipboardFilePromises: func([]app.FilePromise, func()) error {
+			return errors.New("the shell cannot take this tree")
+		},
+		SetClipboardFiles: func(got []string) error {
+			put = append(put, got)
+			return nil
+		},
+	})
+	state.pumpDesktop(session)
+	if got := remote.downloadedVersions(); len(got) != 1 || got[0] != 3 {
+		t.Fatalf("downloaded %v, want the list's version", got)
+	}
+	state.pumpDesktop(session)
+	if len(put) != 1 || !slices.Equal(put[0], paths) {
+		t.Fatalf("put %q, want the downloaded files", put)
+	}
+}
+
+// TestAReplacedPromiseIsNotReleasedForTheNewList keeps the release of an old
+// promise, which the platform can report while a newer one is installed, from
+// freeing the data the newer list still reads.
+func TestAReplacedPromiseIsNotReleasedForTheNewList(t *testing.T) {
+	remote := newPromisingDesktop()
+	remote.list = desktop.ClipboardFileList{Version: 4, Files: []desktop.FileListing{{Name: "a.txt", Size: 1}}}
+	remote.hasList = true
+	var previous func()
+	state, session := fileDesktopState(t, remote, true, Options{
+		ClipboardFilePromises: func() bool { return true },
+		SetClipboardFilePromises: func(files []app.FilePromise, released func()) error {
+			if previous != nil {
+				// The platform replaces the old promise: it reports that one released.
+				previous()
+			}
+			previous = released
+			return nil
+		},
+	})
+	state.pumpDesktop(session)
+
+	// A second list is promised; installing it releases the first promise.
+	remote.mu.Lock()
+	remote.list = desktop.ClipboardFileList{Version: 5, Files: []desktop.FileListing{{Name: "b.txt", Size: 1}}}
+	remote.hasList = true
+	remote.mu.Unlock()
+	state.pumpDesktop(session)
+	state.pumpDesktop(session)
+	if got := remote.releasedVersions(); len(got) != 0 {
+		t.Fatalf("the new list was released by the old promise: %v", got)
+	}
+}
+
+// TestADescriptorTreeTheClipboardCannotTakeIsRefused checks the promise builder
+// against names that are not one path component per level and against a list
+// larger than the clipboard takes; the caller then downloads the files.
+func TestADescriptorTreeTheClipboardCannotTakeIsRefused(t *testing.T) {
+	remote := newPromisingDesktop()
+	cases := map[string][]desktop.FileListing{
+		"escape":     {{Name: `..\escape.txt`, Size: 1}},
+		"absolute":   {{Name: `\windows\system32\cmd.exe`, Size: 1}},
+		"empty part": {{Name: `folder\\file.txt`, Size: 1}},
+		"both":       {{Name: "a", Size: 1}, {Name: "a", Dir: true}},
+		"twice":      {{Name: "a", Size: 1}, {Name: "a", Size: 2}},
+		"file child": {{Name: "a", Size: 1}, {Name: `a\b`, Size: 1}},
+	}
+	for name, entries := range cases {
+		if _, err := desktopFilePromises(remote, 1, entries); err == nil {
+			t.Errorf("%s: the tree was accepted", name)
+		}
+	}
+	many := make([]desktop.FileListing, app.MaxDragFiles+1)
+	for index := range many {
+		many[index] = desktop.FileListing{Name: strings.Repeat("x", 8), Size: 0}
+	}
+	if _, err := desktopFilePromises(remote, 1, many); err == nil {
+		t.Error("a list larger than the clipboard takes was accepted")
+	}
+	// A folder that comes after its children still builds the tree.
+	promises, err := desktopFilePromises(remote, 1, []desktop.FileListing{
+		{Name: `folder\inner.txt`, Size: 3},
+		{Name: "folder", Dir: true},
+	})
+	if err != nil || len(promises) != 1 || !promises[0].Directory {
+		t.Fatalf("the nested tree is %+v, %v", promises, err)
+	}
+	kids, err := promises[0].List()
+	if err != nil || len(kids) != 1 || kids[0].Name != "inner.txt" {
+		t.Fatalf("the folder's children are %+v, %v", kids, err)
+	}
+}
+
+// receiveOnlyState is a desktop session on a computer whose clipboard cannot
+// hold promised files, so a remote copy is saved or waits to be received.
+func receiveOnlyState(t *testing.T, remote *promisingDesktop) (*State, *Session) {
+	t.Helper()
+	return fileDesktopState(t, remote, true, Options{
+		SetClipboardText:      func(string) error { return nil },
+		ClipboardFilePromises: func() bool { return false },
+		SetClipboardFilePromises: func([]app.FilePromise, func()) error {
+			t.Error("a promise was made on a clipboard that cannot hold one")
+			return nil
+		},
+	})
+}
+
+// TestSmallRemoteFilesAreSavedAtOnce keeps the copy-then-paste the user does for
+// a few small files unchanged where a paste cannot read the content later.
+func TestSmallRemoteFilesAreSavedAtOnce(t *testing.T) {
+	remote := newPromisingDesktop()
+	remote.list = desktop.ClipboardFileList{Version: 5, Files: []desktop.FileListing{
+		{Name: "a.txt", Size: autoReceiveBytes / 2},
+		{Name: "folder", Dir: true},
+		{Name: `folder.txt`, Size: autoReceiveBytes / 2},
+	}}
+	remote.hasList = true
+	state, session := receiveOnlyState(t, remote)
+	state.pumpDesktop(session)
+	if got := remote.downloadedVersions(); len(got) != 1 || got[0] != 5 {
+		t.Fatalf("downloaded %v, want the list at once", got)
+	}
+	if session.desk.pendingRemoteFiles() {
+		t.Fatal("a small selection waits for an answer")
+	}
+}
+
+// TestLargeRemoteFilesWaitUntilReceived is the point of the card: copying a
+// large selection in the remote session transfers nothing until the user says
+// to receive it, and the answer saves exactly the list that was offered.
+func TestLargeRemoteFilesWaitUntilReceived(t *testing.T) {
+	remote := newPromisingDesktop()
+	remote.list = desktop.ClipboardFileList{Version: 8, Files: []desktop.FileListing{{Name: "big.iso", Size: autoReceiveBytes + 1}}}
+	remote.hasList = true
+	state, session := receiveOnlyState(t, remote)
+	state.pumpDesktop(session)
+	if got := remote.downloadedVersions(); len(got) != 0 {
+		t.Fatalf("downloaded %v before the user asked", got)
+	}
+	if !session.desk.pendingRemoteFiles() {
+		t.Fatal("no card waits for the files")
+	}
+	state.pumpDesktop(session)
+	if got := remote.downloadedVersions(); len(got) != 0 {
+		t.Fatalf("downloaded %v by a later frame", got)
+	}
+	if !state.clickDesktopReceiveAccept(hitDesktopReceiveAcceptFor.At(int(session.ID))) {
+		t.Fatal("the receive button was not handled")
+	}
+	if got := remote.downloadedVersions(); len(got) != 1 || got[0] != 8 {
+		t.Fatalf("downloaded %v, want the offered list", got)
+	}
+	if session.desk.pendingRemoteFiles() {
+		t.Fatal("the card stays after the files were received")
+	}
+}
+
+// TestRemoteFilesOfUnknownSizeWait treats a server that does not say how large
+// its files are as large: saving them unasked could fill the disk.
+func TestRemoteFilesOfUnknownSizeWait(t *testing.T) {
+	remote := newPromisingDesktop()
+	remote.list = desktop.ClipboardFileList{Version: 2, Files: []desktop.FileListing{{Name: "a.bin", Size: -1}}}
+	remote.hasList = true
+	state, session := receiveOnlyState(t, remote)
+	state.pumpDesktop(session)
+	if len(remote.downloadedVersions()) != 0 || !session.desk.pendingRemoteFiles() {
+		t.Fatalf("downloaded %v, pending %v", remote.downloadedVersions(), session.desk.pendingRemoteFiles())
+	}
+}
+
+// TestLeavingRemoteFilesLetsTheServerGo covers both ways a waiting selection
+// ends without being received: the user dismisses the card, or the remote copies
+// something else. Either way nothing is saved and the server's data is let go.
+func TestLeavingRemoteFilesLetsTheServerGo(t *testing.T) {
+	large := desktop.ClipboardFileList{Version: 9, Files: []desktop.FileListing{{Name: "big.iso", Size: autoReceiveBytes + 1}}}
+	t.Run("dismissed", func(t *testing.T) {
+		remote := newPromisingDesktop()
+		remote.list, remote.hasList = large, true
+		state, session := receiveOnlyState(t, remote)
+		state.pumpDesktop(session)
+		state.clickDesktopReceiveCancel(hitDesktopReceiveCancelFor.At(int(session.ID)))
+		if got := remote.releasedVersions(); len(got) != 1 || got[0] != 9 {
+			t.Fatalf("released %v, want the offered list", got)
+		}
+		if session.desk.pendingRemoteFiles() || len(remote.downloadedVersions()) != 0 {
+			t.Fatal("a dismissed selection was kept or saved")
+		}
+	})
+	t.Run("replaced by text", func(t *testing.T) {
+		remote := newPromisingDesktop()
+		remote.list, remote.hasList = large, true
+		state, session := receiveOnlyState(t, remote)
+		state.pumpDesktop(session)
+		remote.mu.Lock()
+		remote.text, remote.hasText = "hello", true
+		remote.mu.Unlock()
+		state.pumpDesktop(session)
+		if got := remote.releasedVersions(); len(got) != 1 || got[0] != 9 {
+			t.Fatalf("released %v, want the offered list", got)
+		}
+		if session.desk.pendingRemoteFiles() {
+			t.Fatal("the card stays after the remote copied text")
+		}
+	})
+}
+
+// TestWaitingRemoteFilesShowACardWithTheAnswer makes sure the user can see what
+// the remote copied and has the button that saves it: the card is the only place
+// the question lives, since nothing else tells a Mac user the files did not move.
+func TestWaitingRemoteFilesShowACardWithTheAnswer(t *testing.T) {
+	remote := newPromisingDesktop()
+	remote.list = desktop.ClipboardFileList{Version: 1, Files: []desktop.FileListing{
+		{Name: "a.iso", Size: autoReceiveBytes * 4},
+		{Name: "b.iso", Size: autoReceiveBytes * 4},
+	}}
+	remote.hasList = true
+	state, session := receiveOnlyState(t, remote)
+	state.pumpDesktop(session)
+	_, texts := paintedTexts(state)
+	m := state.messages.Tools
+	want := fmt.Sprintf(m.DesktopFilesPendingFmt, 2, formatBytes(autoReceiveBytes*8))
+	if !contains(texts, want) || !contains(texts, m.DesktopFilesReceive) || !contains(texts, state.messages.Cancel) {
+		t.Fatalf("the card paints %q, want %q with the receive and cancel buttons", texts, want)
+	}
+	state.clickDesktopReceiveCancel(hitDesktopReceiveCancelFor.At(int(session.ID)))
+	if _, texts = paintedTexts(state); contains(texts, want) {
+		t.Fatal("the card stays after it was dismissed")
 	}
 }

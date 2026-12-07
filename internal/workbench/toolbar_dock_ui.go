@@ -368,7 +368,7 @@ func (state *State) firstLiveWorkspaceSession() *Session {
 // directly; a tool this does not know yet counts as offered rather than
 // vanishing from the rail (see terminalToolbarOffers).
 func (state *State) terminalToolbarShowsOnSide(session *Session, left bool) bool {
-	if session == nil {
+	if session == nil || state.terminalOnly {
 		return false
 	}
 	managed := state.workspaceManaged(state.deck.ActiveWorkspace())
@@ -434,8 +434,10 @@ func (state *State) terminalToolbarOffers(session *Session, id gfx.ID) bool {
 	switch id {
 	case hitSFTPDetach:
 		return session.hasServer()
+	case hitADBMirror:
+		return session.host.Protocol == protocolADB
 	case hitSFTPOpen, hitConnExport, hitTerminalRecordingExport, hitTerminalRecord,
-		hitTerminalSaveOutput, hitProcessToolsOpen, hitPaneSplitVertical, hitPaneSplitHorizontal,
+		hitTerminalSaveOutput, hitTerminalEncoding, hitContainerToolsOpen, hitProcessToolsOpen, hitPaneSplitVertical, hitPaneSplitHorizontal,
 		hitTerminalSnippets:
 		return true
 	case hitLocalProxyOpen:
@@ -445,6 +447,8 @@ func (state *State) terminalToolbarOffers(session *Session, id gfx.ID) bool {
 		return offered
 	case hitServerLogs:
 		return session.remoteLogHost()
+	case hitMuxToggle:
+		return muxHost(session)
 	case hitToolbarLatency:
 		return state.latencyAvailable(session)
 	case hitPaneClose:
@@ -933,7 +937,7 @@ func (state *State) toolbarDockPointer(event gfx.PointerEvent) gfx.EventResult {
 		drop := state.toolbarDockDropAt(gfx.Point{X: event.X, Y: event.Y})
 		dock.drag = toolbarDockDrag{}
 		if drop.valid {
-			state.moveToolbarDockTool(finished.tool.id, drop.zone, drop.before)
+			state.moveToolbarDockTool(finished.tool.id, drop.zone, drop.before, true)
 		}
 		return gfx.EventResult{Handled: true, Repaint: true}
 	}
@@ -1035,7 +1039,7 @@ func (state *State) drawToolbarDockDrag(d *ui.DrawContext) {
 	}
 	canvas := d.Canvas
 	for _, bounds := range state.toolbarDockDropZones() {
-		canvas.Rounded(bounds.Inset(gfx.All(1)), 4, withAlpha(state.pal.accent, 0.06))
+		canvas.Rounded(bounds.Inset(gfx.All(1)), cornerPx(4), withAlpha(state.pal.accent, 0.06))
 	}
 	if drag.drop.valid {
 		bounds := state.toolbarDockDropZones()[toolbarDockZoneIndex(drag.drop.zone)]
@@ -1046,13 +1050,13 @@ func (state *State) drawToolbarDockDrag(d *ui.DrawContext) {
 				bounds = state.toolbarDockSideBounds(state.viewport)
 			}
 		}
-		canvas.Rounded(bounds.Inset(gfx.All(1)), 4, withAlpha(state.pal.accent, 0.10))
+		canvas.Rounded(bounds.Inset(gfx.All(1)), cornerPx(4), withAlpha(state.pal.accent, 0.10))
 		canvas.Rounded(drag.drop.marker, 1, state.pal.accent)
 	}
 	box := gfx.Rect{X: drag.at.X + 12, Y: drag.at.Y + 12, Width: 36, Height: 36}
 	box.X = min(box.X, state.viewport.Width-box.Width-4)
 	box.Y = min(box.Y, state.viewport.Height-box.Height-4)
-	canvas.RoundedBorder(box, 7, 1, state.pal.accent, state.pal.workspace)
+	canvas.RoundedBorder(box, cornerPx(7), 1, state.pal.accent, state.pal.workspace)
 	if drag.tool.id == hitToolbarLatency {
 		if session, ok := state.terminalSideRailSession(); ok {
 			if text, color, ok := state.latencyInfo(session); ok {
@@ -1075,8 +1079,11 @@ func (state *State) toolbarDockScroll(event gfx.ScrollEvent) gfx.EventResult {
 			continue
 		}
 		delta := event.DeltaX
+		if event.Pages != 0 {
+			delta = event.StepXIn(metrics.toolSize+metrics.gap, dock.bottomViewports[i].Width)
+		}
 		if delta == 0 {
-			delta = event.StepY(metrics.toolSize + metrics.gap)
+			delta = event.StepYIn(metrics.toolSize+metrics.gap, dock.bottomViewports[i].Width)
 		}
 		before := dock.bottomScroll[i]
 		dock.bottomScroll[i] = min(max(before+delta, 0), dock.bottomMax[i])
@@ -1099,7 +1106,7 @@ func (state *State) toolbarDockScroll(event gfx.ScrollEvent) gfx.EventResult {
 			}
 		}
 		before := *scroll
-		*scroll = min(max(before+event.StepY(metrics.toolSize+metrics.gap), 0), dock.sideMax[i])
+		*scroll = min(max(before+event.StepYIn(metrics.toolSize+metrics.gap, viewport.Height), 0), dock.sideMax[i])
 		return gfx.EventResult{Handled: true, Repaint: *scroll != before}
 	}
 	return gfx.EventResult{}

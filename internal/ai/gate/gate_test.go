@@ -15,12 +15,50 @@ import (
 type fakeBackend struct {
 	execs, writes, removes, reads atomic.Int32
 	lastCommand                   string
+	sent                          []byte
 }
 
 type hostListBackend struct{ *fakeBackend }
 
 func (hostListBackend) Hosts(context.Context) ([]HostInfo, error) {
 	return []HostInfo{{ID: "saved-id", Title: "Saved", Address: "ops@host.invalid:22"}}, nil
+}
+
+// refreshingBackend counts the permission reads the gate asks for.
+type refreshingBackend struct {
+	*hostListBackend
+	refreshes  atomic.Int32
+	refreshErr error
+}
+
+func (b *refreshingBackend) RefreshPermissions(context.Context) error {
+	b.refreshes.Add(1)
+	return b.refreshErr
+}
+
+func TestAHostToolIsRefusedWhenPermissionsCannotBeRead(t *testing.T) {
+	backend := &refreshingBackend{hostListBackend: &hostListBackend{&fakeBackend{}}, refreshErr: errors.New("database is busy")}
+	result := (Gate{Backend: backend, Mode: ModeObserve}).Run(context.Background(), tools.NameListHosts, []byte(`{}`))
+	if !result.IsError || !strings.Contains(result.Text, "database is busy") {
+		t.Fatalf("a stale permission set was used: %+v", result)
+	}
+}
+
+func TestAHostToolRefreshesPermissionsAndANoteToolDoesNot(t *testing.T) {
+	ctx := context.Background()
+	backend := &refreshingBackend{hostListBackend: &hostListBackend{&fakeBackend{}}}
+	gate := Gate{Backend: backend, Mode: ModeObserve}
+	if result := gate.Run(ctx, tools.NameListHosts, []byte(`{}`)); result.IsError {
+		t.Fatalf("list_hosts = %+v", result)
+	}
+	if got := backend.refreshes.Load(); got != 1 {
+		t.Fatalf("a host tool refreshed %d times, want 1", got)
+	}
+	// A note tool never touches a host, so it must not read the state.
+	gate.Run(ctx, tools.NameNoteQuery, []byte(`{}`))
+	if got := backend.refreshes.Load(); got != 1 {
+		t.Fatalf("a note tool refreshed %d times, want 0 more", got-1)
+	}
 }
 
 func TestListHostsRequiresAnAuthorizedListerAndClosedArguments(t *testing.T) {
@@ -54,6 +92,10 @@ func (b *fakeBackend) Exec(_ context.Context, a tools.TerminalExecArgs) (ExecRes
 	b.execs.Add(1)
 	b.lastCommand = a.Command
 	return ExecResult{Output: "out", ExitCode: 3}, nil
+}
+func (b *fakeBackend) Send(_ context.Context, a tools.TerminalSendArgs) (int, error) {
+	b.sent = a.SendBytes()
+	return len(b.sent), nil
 }
 func (b *fakeBackend) JobStart(_ context.Context, a tools.TerminalStartArgs) (JobStatus, error) {
 	b.execs.Add(1)
@@ -98,6 +140,36 @@ func TestLowRiskRunsWithoutAskingAndOthersAsk(t *testing.T) {
 	}
 	if res := g.Run(context.Background(), tools.NameTerminalExec, []byte(`{"command":"mkdir /tmp/x"}`)); res.IsError || asked != 1 || backend.execs.Load() != 2 {
 		t.Fatalf("mkdir: %+v asked %d", res, asked)
+	}
+}
+
+// A scope changed while the gate is in use decides the calls after it, both
+// ways, and never lets a critical action run without the word.
+func TestScopeChangeAppliesToTheNextCall(t *testing.T) {
+	backend := &fakeBackend{}
+	asked := 0
+	scope := NewScope(risk.Low)
+	g := Gate{Backend: backend, Policy: risk.Policy{Enabled: true, AutoUpTo: risk.Low}, Scope: scope, Approver: func(context.Context, Request) (bool, string, error) {
+		asked++
+		return false, "", nil
+	}}
+	run := func(command string) Result {
+		return g.Run(context.Background(), tools.NameTerminalExec, []byte(`{"command":"`+command+`"}`))
+	}
+	if res := run("mkdir /tmp/x"); !res.Denied || asked != 1 {
+		t.Fatalf("medium under a low scope: %+v asked %d", res, asked)
+	}
+	scope.Set(risk.Medium)
+	if res := run("mkdir /tmp/x"); res.IsError || asked != 1 || backend.execs.Load() != 1 {
+		t.Fatalf("medium after raising the scope: %+v asked %d", res, asked)
+	}
+	scope.Set(risk.Low)
+	if res := run("mkdir /tmp/x"); !res.Denied || asked != 2 || backend.execs.Load() != 1 {
+		t.Fatalf("medium after lowering the scope: %+v asked %d", res, asked)
+	}
+	scope.Set(risk.High)
+	if res := run("rm -rf /"); !res.Denied || asked != 3 || backend.execs.Load() != 1 {
+		t.Fatalf("critical under a high scope: %+v asked %d", res, asked)
 	}
 }
 
@@ -385,5 +457,27 @@ func TestJobToolsNeedAClientSessionAndAskLikeExec(t *testing.T) {
 	poll := g.Run(ctx, tools.NameTerminalPoll, []byte(`{"job_id":"w1:job","offset":0}`))
 	if poll.IsError || !strings.Contains(poll.Text, "exit status 4") || !strings.Contains(string(poll.Structured), `"skipped_bytes":2`) || !strings.Contains(string(poll.Structured), `"next_offset":5`) {
 		t.Fatalf("poll: %+v", poll)
+	}
+}
+
+// Raw input skips the prompt check terminal_exec relies on, so the gate never
+// runs it below medium risk and shows the bytes with control characters
+// escaped, where an invisible Enter or Ctrl-C would otherwise be approved.
+func TestTerminalSendAsksWithTheRawInputEscaped(t *testing.T) {
+	backend := &fakeBackend{}
+	var seen Request
+	g := Gate{Backend: backend, Policy: risk.Policy{Enabled: true, AutoUpTo: risk.Low}, Approver: func(_ context.Context, r Request) (bool, string, error) {
+		seen = r
+		return true, "", nil
+	}}
+	res := g.Run(context.Background(), tools.NameTerminalSend, []byte(`{"data":"\u0003"}`))
+	if res.IsError || string(backend.sent) != "\x03" || !strings.Contains(res.Text, "sent 1 bytes") {
+		t.Fatalf("send = %+v, sent %q", res, backend.sent)
+	}
+	if seen.Summary != `"\x03"` || seen.Kind != tools.Exec || !strings.Contains(joinReasons(seen.Assessment), "raw input") {
+		t.Fatalf("approval = %+v", seen)
+	}
+	if res := (Gate{Backend: backend, Mode: ModeObserve}).Run(context.Background(), tools.NameTerminalSend, []byte(`{"enter":true}`)); !res.Denied {
+		t.Fatalf("read-only mode sent raw input: %+v", res)
 	}
 }

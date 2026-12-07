@@ -6,7 +6,6 @@ import (
 	"sync"
 
 	"github.com/vivaui/viva/gfx"
-	"motty/internal/completion"
 	layoutcore "motty/internal/workspace"
 )
 
@@ -17,12 +16,12 @@ import (
 
 // Group is the windows of a process.
 type Group struct {
-	mu               sync.Mutex
-	members          []*State
-	completionStores map[string]*completion.CatalogStore
-	historyClears    map[string]*historyClearJob
-	shareOnce        sync.Once
-	shares           *localProxyManager
+	protection    *applicationProtection
+	mu            sync.Mutex
+	members       []*State
+	historyClears map[string]*historyClearJob
+	shareOnce     sync.Once
+	shares        *localProxyManager
 	// remoteClip is the server files the user copied, from any window. The
 	// system clipboard cannot name a server path, so the process keeps them.
 	remoteClip sftpClipboard
@@ -143,13 +142,37 @@ func (group *Group) assistantChoicesChanged(origin *State) {
 	}
 }
 
-// sessionCount is how many sessions are open in all the windows.
-func (group *Group) sessionCount() int {
+// liveSessionCount is how many sessions in all the windows still hold a
+// connection a restart would end. A tab whose connection already ended is not
+// one: it is restored after the restart and has nothing left to disconnect.
+func (group *Group) liveSessionCount() int {
 	group.mu.Lock()
 	defer group.mu.Unlock()
 	count := 0
 	for _, member := range group.members {
-		count += len(member.sessions)
+		count += member.liveSessionCount()
+	}
+	return count
+}
+
+// liveSessionCount is how many of this window's sessions a restart would end:
+// one that is connecting or connected, or one whose shell ended but whose file
+// panel still uses the connection. An ended connection leaves only a tab to
+// restore, so it is not counted.
+func (state *State) liveSessionCount() int {
+	count := 0
+	for index := range state.sessions {
+		session := &state.sessions[index]
+		switch workspaceSessionState(session) {
+		case workspacePanePending, workspacePaneConnected:
+			count++
+		case workspacePaneSettled:
+			// The shell ended, but a file panel may still be transferring over
+			// the same connection; a restart ends that work too.
+			if session.keptAfterShell {
+				count++
+			}
+		}
 	}
 	return count
 }
@@ -274,6 +297,30 @@ func (state *State) fileDragTabAt(at gfx.Point, exclude *sftpWindow) (*State, ui
 	return nil, 0, false
 }
 
+// terminalPaneAtScreen is the live terminal under a screen point in any main
+// window, with the window it belongs to and the pane it fills. Only a window
+// showing its terminal page has one; a file tab takes the whole page.
+func (state *State) terminalPaneAtScreen(at gfx.Point) (*State, *Session, gfx.Rect, bool) {
+	for _, member := range state.dropStates() {
+		if member == nil || member.closed || (member.windowVisible != nil && !member.windowVisible()) {
+			continue
+		}
+		if member.frame == nil || !member.terminalPage() {
+			continue
+		}
+		frame, ok := member.frame()
+		if !ok || !pointInRect(at.X, at.Y, frame) {
+			continue
+		}
+		session, bounds, ok := member.terminalPaneAt(at.X-frame.X, at.Y-frame.Y)
+		if !ok {
+			continue
+		}
+		return member, session, bounds, true
+	}
+	return nil, nil, gfx.Rect{}, false
+}
+
 // SetShortcutCapture gives the state the window's way of taking the system's shortcuts (the
 // Windows key and its chords, Alt+Tab, Ctrl+Esc) for itself while it has the keyboard focus. The
 // state asks for them only while a remote desktop holds the keyboard.
@@ -342,9 +389,7 @@ func (state *State) detachWorkspace(id layoutcore.WorkspaceID) (*tabPayload, boo
 		if files := session.files; files != nil && files.dedicated != nil && state.modalSession == files.dedicated.session.ID {
 			state.closeModal()
 		}
-		if state.broadcast == id {
-			state.broadcast = 0
-		}
+		state.clearWorkspaceBroadcast(id)
 	}
 	if state.sessionLogs.queue != nil {
 		fence := state.sessionLogs.queue.Fence()
@@ -367,7 +412,7 @@ func (state *State) detachWorkspace(id layoutcore.WorkspaceID) (*tabPayload, boo
 	state.sessions = kept
 	state.syncActiveSession()
 	if state.deck.ActiveWorkspace() == 0 {
-		state.activeSection = sectionHosts
+		state.setActiveSection(sectionHosts)
 		state.activeSessionID = 0
 	}
 	state.rebuildTabOptions()
@@ -399,7 +444,7 @@ func (state *State) attachPayload(payload *tabPayload, drop tabDrop) bool {
 	}
 	dockInto := state.deck.ActiveWorkspace()
 	docking := drop.kind == dropDock && dockInto != 0
-	if docking && len(state.deck.Panes(dockInto, nil))+len(payload.dto.Panes) > layoutcore.MaxPanes {
+	if docking && len(state.deck.Panes(dockInto, nil))+len(payload.dto.Panes) > state.workspacePanes() {
 		return false
 	}
 	// The sessions get this window's identifiers.
@@ -445,8 +490,12 @@ func (state *State) attachPayload(payload *tabPayload, drop tabDrop) bool {
 		added = append(added, session.ID)
 	}
 	index := len(state.workspaceTabs)
+	newPlace, hasNewPlace := -1, false
 	if drop.kind == dropReorder {
 		index = drop.boundary
+		if !docking {
+			newPlace, hasNewPlace = state.settingsPlaceAfterWorkspaceDrop(drop, 0)
+		}
 	}
 	id, err := state.deck.Import(payload.dto, renamed, index)
 	if err != nil {
@@ -492,8 +541,11 @@ func (state *State) attachPayload(payload *tabPayload, drop tabDrop) bool {
 	}
 	state.adoptTransfers(payload.transfers)
 	state.syncActiveSession()
-	state.activeSection = sectionTerminal
+	state.setActiveSection(sectionTerminal)
 	state.rebuildTabOptions()
+	if hasNewPlace {
+		state.placeSettingsTab(newPlace)
+	}
 	state.refreshWorkspaceViews()
 	state.fitWorkspaceTerminals(id)
 	state.fitSFTP(state.viewport)
@@ -569,17 +621,4 @@ func combineLogBarriers(previous, current <-chan struct{}) <-chan struct{} {
 		close(done)
 	}()
 	return done
-}
-
-// hostByCatalogID finds a saved host by its stable identifier.
-func (state *State) hostByCatalogID(catalogID string) (Host, bool) {
-	if catalogID == "" {
-		return Host{}, false
-	}
-	for _, host := range state.hosts {
-		if host.CatalogID == catalogID {
-			return host, true
-		}
-	}
-	return Host{}, false
 }

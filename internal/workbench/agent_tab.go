@@ -26,6 +26,7 @@ const (
 	agentPi
 	agentOpenCode
 	agentGrok
+	agentAntigravity
 )
 
 // agentProbeGap is the least time between two reads of a tab's foreground
@@ -64,6 +65,8 @@ var agentCommands = map[string]codingAgent{
 	"opencode2":   agentOpenCode,
 	"grok":        agentGrok,
 	"grok-build":  agentGrok,
+	"agy":         agentAntigravity,
+	"antigravity": agentAntigravity,
 }
 
 func agentIcon(agent codingAgent) (gfx.Icon, bool) {
@@ -90,6 +93,8 @@ func agentIcon(agent codingAgent) (gfx.Icon, bool) {
 		return icons.AiOpencode, true
 	case agentGrok:
 		return icons.AiGrok, true
+	case agentAntigravity:
+		return icons.AiAntigravity, true
 	default:
 		return gfx.Icon{}, false
 	}
@@ -122,6 +127,8 @@ func agentName(agent codingAgent) string {
 		return "OpenCode"
 	case agentGrok:
 		return "Grok"
+	case agentAntigravity:
+		return "Antigravity"
 	default:
 		return ""
 	}
@@ -281,5 +288,12 @@ func (state *State) paintTabBadge(canvas *gfx.Canvas, session *Session, bounds g
 			return
 		}
 	}
-	state.paintHostCatalogIcon(canvas, session.host, bounds, fill)
+	host := session.host
+	if session.dialedProtocol == protocolWSL {
+		host.Protocol = protocolWSL
+		if conn, ok := session.conn.(*localConn); ok {
+			host.localShell = conn.shell
+		}
+	}
+	state.paintHostCatalogIcon(canvas, host, bounds, fill)
 }

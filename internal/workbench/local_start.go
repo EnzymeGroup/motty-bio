@@ -6,31 +6,32 @@ package workbench
 type localStartPolicy uint8
 
 const (
-	// localStartRemember is the zero value and the default: a local tab brought
-	// back by reopening the app starts its shell in the folder it was last in,
-	// the way it was left, and a new local terminal starts where the user is.
-	localStartRemember localStartPolicy = iota
-	// localStartHome starts every local tab in the home folder: a restored tab
-	// forgets where it was (and still starts), and a new one inherits nothing.
-	localStartHome
+	// localStartHome is the zero value and the default: every local tab starts
+	// in the home folder, a restored tab forgets where it was (and still
+	// starts), and a new one inherits nothing.
+	localStartHome localStartPolicy = iota
+	// localStartRemember starts a local tab brought back by reopening the app
+	// in the folder it was last in, the way it was left, and starts a new local
+	// terminal where the user is.
+	localStartRemember
 )
 
 func (policy localStartPolicy) String() string {
-	if policy == localStartHome {
-		return "home"
+	if policy == localStartRemember {
+		return "remember"
 	}
-	return "remember"
+	return "home"
 }
 
 func localStartPolicyFromString(value string) localStartPolicy {
-	if value == localStartHome.String() {
-		return localStartHome
+	if value == localStartRemember.String() {
+		return localStartRemember
 	}
-	return localStartRemember
+	return localStartHome
 }
 
 // settingsLocalStartChoices are the choices the local folder row offers.
-var settingsLocalStartChoices = [...]localStartPolicy{localStartRemember, localStartHome}
+var settingsLocalStartChoices = [...]localStartPolicy{localStartHome, localStartRemember}
 
 func (state *State) settingsLocalStartLabel(policy localStartPolicy) string {
 	if policy == localStartHome {
@@ -63,7 +64,7 @@ func (state *State) newLocalTerminalDirectory() string {
 	if state.localStart == localStartHome {
 		return ""
 	}
-	if session, ok := state.sessionByIDPointer(state.activeSessionID); ok && session.isLocal() && session.localDirectory != "" {
+	if session, ok := state.sessionByIDPointer(state.activeSessionID); ok && session.HostID == localHostID && session.localDirectory != "" {
 		return session.localDirectory
 	}
 	return state.lastLocalDirectory
@@ -83,7 +84,7 @@ func (state *State) noteLocalDirectory(directory string) {
 // window closed with several local tabs reopens new ones where the user was
 // looking rather than wherever a background shell last printed a prompt.
 func (state *State) noteActiveLocalDirectory() {
-	if session, ok := state.sessionByIDPointer(state.activeSessionID); ok && session.isLocal() {
+	if session, ok := state.sessionByIDPointer(state.activeSessionID); ok && session.HostID == localHostID {
 		state.noteLocalDirectory(session.localDirectory)
 	}
 }
@@ -96,7 +97,7 @@ func (state *State) noteActiveLocalDirectory() {
 func (state *State) startRestoredLocalSessions() {
 	for index := range state.sessions {
 		session := &state.sessions[index]
-		if !session.isLocal() || !session.restored || !state.canReconnect(session) {
+		if session.HostID != localHostID || !session.restored || !state.canReconnect(session) {
 			continue
 		}
 		session.autoRestore = true
@@ -108,7 +109,7 @@ func (state *State) startRestoredLocalSessions() {
 // shell, which the first Wake starts.
 func (state *State) hasRestoredLocalSession() bool {
 	for index := range state.sessions {
-		if session := &state.sessions[index]; session.isLocal() && session.restored {
+		if session := &state.sessions[index]; session.HostID == localHostID && session.restored {
 			return true
 		}
 	}

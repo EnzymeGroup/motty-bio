@@ -1003,6 +1003,97 @@ func TestForwardBackgroundTunnelResumesAfterItsConnectionDrops(t *testing.T) {
 	}
 }
 
+// A background forward is a service: a latency spike can outlast the session
+// retry budget, and the transport must keep trying on its own rather than park
+// the forward on "action required" until the network path changes.
+func TestBackgroundForwardTunnelKeepsRetryingPastTheReconnectBudget(t *testing.T) {
+	world, options := newWorld(t)
+	now := 10 * time.Second
+	options.Now = func() time.Duration { return now }
+	state := newTestState(t, options)
+	state.connectionReconnect = reconnectThree
+	addForwardRule(t, state, "Database", freePort(t), "database.internal", 5432)
+	state.Click(hitForwardRowEditList.At(int(state.selectedForwardID)))
+	state.Click(hitForwardDialogResume)
+	state.Click(hitForwardDialogSubmit)
+	state.Click(hitForwardRowToggleList.At(int(state.selectedForwardID)))
+	forward := &state.forwards[0]
+	world.conns[0].set(func(status *sshconn.Status) { status.Phase = sshconn.PhaseConnected })
+	state.Wake()
+
+	// The RTT spike trips keepalive; every retry inside the budget times out
+	// while the network path itself stays the same.
+	world.conns[0].set(func(status *sshconn.Status) {
+		status.Phase = sshconn.PhaseClosed
+		status.Err = errors.Join(sshconn.ErrDisconnected, sshconn.ErrKeepAliveTimeout)
+	})
+	state.Wake()
+	for _, delay := range []time.Duration{time.Second, 2 * time.Second, 4 * time.Second} {
+		now += delay
+		state.Wake()
+		world.conns[len(world.conns)-1].set(func(status *sshconn.Status) {
+			status.Phase = sshconn.PhaseFailed
+			status.Err = errors.New("i/o timeout")
+		})
+		state.Wake()
+	}
+
+	if forward.runner != nil || !forward.pending || len(state.forwardTunnels) != 1 {
+		t.Fatalf("after the retry budget: forward=%+v tunnels=%d", *forward, len(state.forwardTunnels))
+	}
+	if forward.cells[4] != state.messages.ForwardWaiting {
+		t.Fatalf("status after the retry budget = %q, want the waiting state", forward.cells[4])
+	}
+	tunnel := state.forwardTunnels[0]
+	if !tunnel.retryPending || tunnel.retryDue <= now {
+		t.Fatalf("tunnel retry pending=%v due=%v now=%v", tunnel.retryPending, tunnel.retryDue, now)
+	}
+
+	// With no link change, the tunnel retries on its own, and the forward comes
+	// back once the path is fast again.
+	dialed := len(world.conns)
+	now = tunnel.retryDue
+	state.Wake()
+	if len(world.conns) != dialed+1 {
+		t.Fatalf("self retry dialed %d connections, want %d", len(world.conns), dialed+1)
+	}
+	world.conns[len(world.conns)-1].set(func(status *sshconn.Status) { status.Phase = sshconn.PhaseConnected })
+	state.Wake()
+	if forward.runner == nil || forward.pending {
+		t.Fatalf("forward after self recovery = %+v", *forward)
+	}
+}
+
+// Retrying is for a transport that can come back: a rejected login still stops
+// the forward and asks the user, however long it waits.
+func TestBackgroundForwardTunnelStopsOnRejectedCredentials(t *testing.T) {
+	world, options := newWorld(t)
+	now := 10 * time.Second
+	options.Now = func() time.Duration { return now }
+	state := newTestState(t, options)
+	state.connectionReconnect = reconnectForever
+	addForwardRule(t, state, "Database", freePort(t), "database.internal", 5432)
+	state.Click(hitForwardRowEditList.At(int(state.selectedForwardID)))
+	state.Click(hitForwardDialogResume)
+	state.Click(hitForwardDialogSubmit)
+	state.Click(hitForwardRowToggleList.At(int(state.selectedForwardID)))
+	forward := &state.forwards[0]
+
+	world.conns[0].set(func(status *sshconn.Status) {
+		status.Phase = sshconn.PhaseFailed
+		status.Err = sshconn.ErrAuthFailed
+	})
+	state.Wake()
+	if len(state.forwardTunnels) != 0 || forward.pending || forward.cells[4] != state.messages.ForwardStoppedError {
+		t.Fatalf("forward after a rejected login: forward=%+v tunnels=%d", *forward, len(state.forwardTunnels))
+	}
+	now += 30 * time.Second
+	state.Wake()
+	if len(world.conns) != 1 {
+		t.Fatalf("rejected login dialed %d connections, want no retry", len(world.conns))
+	}
+}
+
 func TestForwardBackgroundTunnelStopsWhenReconnectIsOff(t *testing.T) {
 	world, options := newWorld(t)
 	state := newTestState(t, options)
@@ -2144,5 +2235,84 @@ func TestForwardWithAutoStartStartsWhenATabConnectsToItsHost(t *testing.T) {
 	}
 	if state.forwards[1].runner != nil {
 		t.Fatalf("forward without auto-start was started: %+v", state.forwards[1])
+	}
+}
+
+func TestForwardRuntimeRefusalShowsDeduplicatedNotice(t *testing.T) {
+	world, options := newWorld(t)
+	state := newTestState(t, options)
+	fake := connect(t, state, world)
+	fake.set(func(status *sshconn.Status) { status.Phase = sshconn.PhaseConnected })
+	state.Wake()
+
+	fake.dial = func(context.Context, string, string) (net.Conn, error) {
+		return nil, &ssh.OpenChannelError{Reason: ssh.Prohibited, Message: "open failed"}
+	}
+	addForwardRule(t, state, "PermitOpen Refused", freePort(t), "127.0.0.1", 3306)
+	refusedFwd := &state.forwards[0]
+
+	// Starting a forward does not produce speculative warnings before a connection is actually refused.
+	state.Click(hitForwardRowToggleList.At(int(refusedFwd.ID)))
+	waitForward(t, state, func() bool { return refusedFwd.runner != nil })
+	if len(state.fileNotices.items) != 0 {
+		t.Fatalf("unexpected speculative notice on start: %+v", state.fileNotices.items)
+	}
+
+	// First refused connection triggers a visible toast notice and updates the row detail.
+	client1, err := net.Dial("tcp", refusedFwd.runner.Status().ListenAddress)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.ReadAll(client1)
+	_ = client1.Close()
+
+	waitForward(t, state, func() bool { return len(state.fileNotices.items) == 1 })
+	if got := state.fileNotices.items[0]; got.title != "PermitOpen Refused" || got.detail != state.messages.ForwardRefusedHint {
+		t.Fatalf("notice = %+v, want title %q and detail %q", got, "PermitOpen Refused", state.messages.ForwardRefusedHint)
+	}
+	if refusedFwd.detail != state.messages.ForwardRefusedHint {
+		t.Fatalf("forward detail = %q, want %q", refusedFwd.detail, state.messages.ForwardRefusedHint)
+	}
+
+	// Subsequent refused connections on the same running forward do not spam duplicate notices.
+	client2, err := net.Dial("tcp", refusedFwd.runner.Status().ListenAddress)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.ReadAll(client2)
+	_ = client2.Close()
+	state.Wake()
+	if len(state.fileNotices.items) != 1 {
+		t.Fatalf("expected 1 deduplicated notice, got %d", len(state.fileNotices.items))
+	}
+	state.Click(hitForwardRowToggleList.At(int(refusedFwd.ID)))
+}
+
+func TestRemoteForwardRefusedShowsLocalizedWarning(t *testing.T) {
+	world, options := newWorld(t)
+	state := newTestState(t, options)
+	fake := connect(t, state, world)
+	fake.set(func(status *sshconn.Status) { status.Phase = sshconn.PhaseConnected })
+	state.Wake()
+
+	fake.listen = func(string, string) (net.Listener, error) {
+		return nil, errors.New("ssh: tcpip-forward request denied by peer")
+	}
+	openForwardEditor(t, state)
+	state.forwardEditor.mode = portforward.ModeRemote
+	replaceForwardField(state, hitForwardDialogLabel, "Remote Web")
+	replaceForwardField(state, hitForwardDialogLocalPort, "18080")
+	replaceForwardField(state, hitForwardDialogDestination, "127.0.0.1")
+	replaceForwardField(state, hitForwardDialogDestinationPort, "8080")
+	state.Click(hitForwardDialogSubmit)
+
+	forward := &state.forwards[0]
+	state.Click(hitForwardRowToggleList.At(int(forward.ID)))
+	waitForward(t, state, func() bool { return !forward.starting && forward.lastError != "" })
+	if forward.lastError != state.messages.ForwardRemoteRefusedHint {
+		t.Fatalf("lastError = %q, want %q", forward.lastError, state.messages.ForwardRemoteRefusedHint)
+	}
+	if len(state.fileNotices.items) != 1 || state.fileNotices.items[0].detail != state.messages.ForwardRemoteRefusedHint {
+		t.Fatalf("notices = %+v, want remote forward refused warning", state.fileNotices.items)
 	}
 }

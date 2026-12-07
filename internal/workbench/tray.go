@@ -1,6 +1,7 @@
 package workbench
 
 import (
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strconv"
@@ -8,6 +9,7 @@ import (
 
 	"github.com/vivaui/viva/app"
 	"motty/internal/buildinfo"
+	"motty/internal/configstore"
 	"motty/internal/update"
 	layoutcore "motty/internal/workspace"
 )
@@ -58,6 +60,39 @@ func (tray *Tray) Remove(state *State) {
 // WindowCount is how many windows are listed, hidden ones included.
 func (tray *Tray) WindowCount() int { return len(tray.members) }
 
+// ShowHidden brings back every window hiding in the status area. It runs before
+// the icon goes away, so no window is left with no way back.
+func (tray *Tray) ShowHidden() {
+	for _, member := range tray.members {
+		if member.window.Hidden() {
+			member.window.Show()
+		}
+	}
+}
+
+// TrayIconHidden reports whether the settings saved on this computer ask for no
+// status-area icon. The launcher reads it once at start, before any window
+// exists, so an icon the user turned off is never put up. A store that cannot be
+// read keeps the icon: the default is to show it.
+func TrayIconHidden(path string) bool {
+	store, err := configstore.OpenShared(path, configFormat)
+	if err != nil {
+		return false
+	}
+	defer store.Close()
+	_, local, err := store.Load()
+	if err != nil {
+		return false
+	}
+	var saved struct {
+		TrayIconOff bool `json:"tray_icon_off"`
+	}
+	if err := json.Unmarshal(local[localKey], &saved); err != nil {
+		return false
+	}
+	return saved.TrayIconOff
+}
+
 // SessionCount is how many sessions are open in all windows.
 func (tray *Tray) SessionCount() int {
 	count := 0
@@ -100,13 +135,19 @@ func (state *State) closeActionVisible() bool {
 	return state.options.StatusArea != nil && state.options.StatusArea()
 }
 
-// StaysInTray reports whether closing the last window, or a window that has
-// sessions, hides it into the status area instead of closing it.
+// StaysInTray reports whether closing the last window hides it into the status
+// area instead of closing it.
 func (state *State) StaysInTray() bool { return state.closeAction == closeToTray }
 
-// WantsToStay reports whether a window with sessions should hide rather than
-// close: closing it would end connections the user may still be using.
-func (state *State) WantsToStay() bool { return len(state.sessions) > 0 }
+// HidesOnClose reports whether closing this window, while windowCount windows
+// are open, hides it into the status area instead of closing it. Only the last
+// window hides: a window the user closes while another one is open is one they
+// are done with, so it ends its sessions (after the close question) and drops
+// its record. The status area is what keeps the application running when its
+// last window goes.
+func (state *State) HidesOnClose(windowCount int) bool {
+	return state.StaysInTray() && windowCount <= 1
+}
 
 // NoteHiddenToTray tells the user, once per device, that closing the window did
 // not quit: the sessions stay connected and the status icon brings the window
@@ -128,13 +169,18 @@ func (state *State) NoteHiddenToTray() {
 }
 
 // ConfirmClose asks before a window that is about to quit takes its sessions
-// with it, and runs allow only when the user agrees. It reports whether it took
-// over; false means the caller may close at once, either because nothing is open
-// or because the user turned the question off. Asking a second time while the
-// question is up closes, since the user insists.
-func (state *State) ConfirmClose(allow func()) bool {
+// with it, and runs allow only when the user agrees. endsProgram names the
+// application in the question when this is the last window; another window is
+// named as the window it is, since the application keeps running. It reports
+// whether it took over; false means the caller may close at once, either
+// because nothing is open or because the user turned the question off. Asking a
+// second time while the question is up closes, since the user insists.
+func (state *State) ConfirmClose(endsProgram bool, allow func()) bool {
+	if state.appAccessBlocked() {
+		return state.ConfirmDocumentClose(allow)
+	}
 	if state.ConfirmDocumentClose(func() {
-		if !state.ConfirmClose(allow) {
+		if !state.ConfirmClose(endsProgram, allow) {
 			allow()
 		}
 	}) {
@@ -147,8 +193,12 @@ func (state *State) ConfirmClose(allow func()) bool {
 		return false
 	}
 	m := state.messages.Tools
+	title, description := m.CloseWindowTitle, fmt.Sprintf(m.CloseWindowDescriptionFmt, len(state.sessions))
+	if endsProgram {
+		title, description = m.CloseAppTitle, fmt.Sprintf(m.CloseAppDescriptionFmt, len(state.sessions))
+	}
 	state.openForm(formDialog{
-		title: m.CloseAppTitle, description: fmt.Sprintf(m.CloseAppDescriptionFmt, len(state.sessions)), submit: m.CloseAppConfirm, danger: true,
+		title: title, description: description, submit: m.CloseAppConfirm, danger: true,
 		run: func(*State, *formDialog) string {
 			allow()
 			return ""
@@ -185,6 +235,12 @@ func (tray *Tray) Menu() []app.MenuItem {
 	}
 	member, _ := tray.visibleMember()
 	messages := tray.members[0].state.messages
+	if tray.members[0].state.appAccessBlocked() {
+		return []app.MenuItem{
+			{ID: "show-window", Title: productText(messages.TrayShowWindow), OnSelect: tray.ShowWindow},
+			{ID: "quit", Title: productText(messages.TrayQuit), OnSelect: tray.quit},
+		}
+	}
 	count := tray.SessionCount()
 	items := make([]app.MenuItem, 0, 10+count)
 	heading := messages.TrayEmpty
@@ -195,13 +251,15 @@ func (tray *Tray) Menu() []app.MenuItem {
 	if count > 0 {
 		items = tray.appendSessions(items)
 	}
-	if hosts := tray.hostItems(member); len(hosts) > 0 {
+	// A terminal-only window keeps the menu to its sessions and shells.
+	terminalOnly := member.state != nil && member.state.terminalOnly
+	if hosts := tray.hostItems(member); len(hosts) > 0 && !terminalOnly {
 		items = append(items,
 			app.MenuItem{Separator: true},
 			app.MenuItem{ID: "hosts", Title: messages.NavHosts, Submenu: hosts},
 		)
 	}
-	if workspaces := tray.workspaceItems(member); len(workspaces) > 0 {
+	if workspaces := tray.workspaceItems(member); len(workspaces) > 0 && !terminalOnly {
 		items = append(items, app.MenuItem{ID: "workspaces", Title: messages.NavWorkspaces, Submenu: workspaces})
 	}
 	return append(items,
@@ -396,7 +454,7 @@ func (tray *Tray) sessionItem(member trayMember, session *Session) app.MenuItem 
 
 // reveal brings a window forward at one of its sessions.
 func (tray *Tray) reveal(member trayMember, id uint32) {
-	if !member.state.RevealSession(id) {
+	if member.state.appAccessBlocked() || !member.state.RevealSession(id) {
 		return
 	}
 	member.window.Show()
@@ -405,6 +463,10 @@ func (tray *Tray) reveal(member trayMember, id uint32) {
 
 // openHost connects a saved host and brings the selected window forward.
 func (tray *Tray) openHost(member trayMember, catalogID string) {
+	if member.state.appAccessBlocked() {
+		member.window.Show()
+		return
+	}
 	host, ok := member.state.hostByCatalogID(catalogID)
 	if !ok {
 		return
@@ -428,6 +490,10 @@ func (tray *Tray) invalidate(member trayMember) {
 // reports it over the window, which is shown either way.
 func (tray *Tray) openWorkspace(member trayMember, templateID string) {
 	state := member.state
+	if state.appAccessBlocked() {
+		member.window.Show()
+		return
+	}
 	if _, _, ok := state.workspaceTemplateByID(templateID); !ok {
 		return
 	}
@@ -456,6 +522,10 @@ func (tray *Tray) visibleMember() (trayMember, bool) {
 func (tray *Tray) openLocalTerminal() {
 	member, ok := tray.visibleMember()
 	if !ok {
+		return
+	}
+	if member.state.appAccessBlocked() {
+		member.window.Show()
 		return
 	}
 	member.state.openLocalTerminal()

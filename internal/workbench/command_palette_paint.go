@@ -79,7 +79,7 @@ func (state *State) declareCommandPalette(c ui.C) {
 	})
 	dialog.Body(palette.body)
 	if dialog.Dismissed() {
-		state.closeCommandPalette()
+		state.dismissCommandPalette()
 	}
 }
 
@@ -131,7 +131,7 @@ func (state *State) declareCommandPaletteBody(c ui.C) {
 				ui.Spacer(c).Height(6).Shrink(0)
 			}
 		}
-		ui.TextFieldID(c, hitCommandPaletteSearch, &palette.searchField, palette.searchLabel, palette.searchPlace).
+		ui.TextField(c, &palette.searchField, palette.searchLabel, palette.searchPlace, ui.WithID(hitCommandPaletteSearch)).
 			Height(36).FillWidth().Shrink(0).NavigationKeys()
 		if count == 0 {
 			palette.listRect = gfx.Rect{}
@@ -225,7 +225,7 @@ func (state *State) declareCommandPaletteBarToggle(c ui.C) {
 		if checked {
 			fill, boxBorder = pal.accent, pal.accent
 		}
-		ui.Stack(c).Size(side, side).Shrink(0).Radius(4).Background(fill).Border(1, boxBorder).Children(func() {
+		ui.Stack(c).Size(side, side).Shrink(0).Radius(cornerPx(4)).Background(fill).Border(1, boxBorder).Children(func() {
 			if checked {
 				ui.Icon(c, lucideIcons[iconCheck]).Size(10, 10).Color(pal.onAccent)
 			}
@@ -328,9 +328,35 @@ func (state *State) declareCommandPaletteRow(c ui.C, entry commandPaletteEntry, 
 				})
 			})
 		}
+		// A shell can be started with administrator rights from its own row: the
+		// shield shows on the row the pointer or the selection is on, and keeps
+		// its room otherwise so the row does not shift.
+		if shield := connectPickElevated(entry.target); !shield.IsZero() && state.canStartElevated() {
+			canvas := c.Canvas()
+			slot := ui.Stack(c).Size(24, 24).Shrink(0)
+			if selected || canvas != nil && (canvas.Hovered() == id || canvas.Hovered() == shield) {
+				var wash gfx.Color
+				if canvas != nil && canvas.Hovered() == shield {
+					wash = state.pal.line
+					if selected {
+						wash = withAlpha(state.pal.onAccent, 0.2)
+					}
+				}
+				ink := state.pal.muted
+				if selected {
+					ink = state.pal.onAccent
+				}
+				slot.HitWith(shield, state.messages.LocalShellElevated, gfx.HitOptions{Role: gfx.RoleButton, SkipTab: true, SkipFocus: true, Hint: state.messages.LocalShellElevated}).Children(func() {
+					ui.Row(c).Fill().Radius(radius.item).Background(wash)
+					ui.Row(c).Fill().Items(ui.Center).Justify(ui.Center).Children(func() {
+						ui.Icon(c, lucideIcons[iconShield]).Size(14, 14).Color(ink).Shrink(0)
+					})
+				})
+			}
+		}
 		// A saved host can be opened for editing from its own row: the pencil
 		// opens the host's dialog instead of connecting.
-		if edit := connectPickEdit(entry.target); !edit.IsZero() {
+		if edit := connectPickEdit(entry.target); palette.connect && !edit.IsZero() {
 			var editWash gfx.Color
 			if canvas := c.Canvas(); canvas != nil && canvas.Hovered() == edit {
 				editWash = state.pal.line

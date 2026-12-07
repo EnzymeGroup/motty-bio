@@ -200,7 +200,7 @@ func wslStartDirectory(dir, distro string) string {
 
 // wslEnvironmentVariables are the variables WSL is told to carry into the
 // distribution, besides the ones the user already shares.
-var wslEnvironmentVariables = []string{"TERM", "COLORTERM", WSLDirectoryVariable}
+var wslEnvironmentVariables = []string{"TERM", "COLORTERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSION", WSLDirectoryVariable}
 
 // wslShared is WSLENV with the variables a Motty shell needs added, keeping
 // whatever the user already shares and its translation flags.
@@ -240,7 +240,13 @@ func wslCommandLine(script string) string {
 // exe: its arguments, and the environment to add to the process's own.
 func wslLaunch(exe string, config Config, distro, inheritedWSLENV string) (program string, args, env []string) {
 	args = []string{"-d", distro}
+	if config.WSLUser != "" {
+		args = append(args, "--user", config.WSLUser)
+	}
 	cd := wslStartDirectory(config.Dir, distro)
+	if cd == "" {
+		cd = config.WSLDirectory
+	}
 	switch {
 	case len(config.Args) > 0:
 		// An explicit command runs as given, without the integration.

@@ -37,6 +37,7 @@ const (
 	appearancePinnedDark appearanceMode = iota
 	appearancePinnedLight
 	appearanceFollowSystem
+	appearanceCustom
 )
 
 // saved is the mode as the state file keeps it. Dark is the default and is kept
@@ -49,6 +50,8 @@ func (m appearanceMode) saved() string {
 		return "light"
 	case appearanceFollowSystem:
 		return "system"
+	case appearanceCustom:
+		return "custom"
 	}
 	return ""
 }
@@ -61,6 +64,8 @@ func appearanceModeFromString(value string) appearanceMode {
 		return appearancePinnedDark
 	case "system":
 		return appearanceFollowSystem
+	case "custom":
+		return appearanceCustom
 	}
 	return appearancePinnedDark
 }
@@ -89,7 +94,9 @@ func (state *State) switchLook(theme gfx.Theme, switchState gfx.State, progress 
 // palette is every color the workbench paints with. Switching the theme swaps
 // one pointer; nothing else about painting changes.
 type palette struct {
-	dark bool
+	hideApplicationBackground bool
+	customApplicationColors   bool
+	dark                      bool
 
 	shell        gfx.Color // window bar, sidebar and the frame around the workspace
 	workspace    gfx.Color // main content, dialogs
@@ -114,6 +121,12 @@ type palette struct {
 	muted gfx.Color
 	faint gfx.Color
 
+	// focus is the keyboard focus ring. It is a neutral gray rather than the
+	// accent ink, as shadcn's ring token is, so a focused control reads as
+	// focused and not as a second primary action; components take it as
+	// theme.Ring.
+	focus gfx.Color
+
 	accent     gfx.Color
 	accentHot  gfx.Color
 	accentSoft gfx.Color // tinted backgrounds for accent icons
@@ -125,8 +138,11 @@ type palette struct {
 
 	// cursor is the terminal's cursor block; ansi are its sixteen named
 	// colors, chosen to stay legible on the terminal background.
-	cursor gfx.Color
-	ansi   [16][3]uint8
+	cursor          gfx.Color
+	ansi            [16][3]uint8
+	selection       gfx.Color
+	selectionText   gfx.Color
+	customSelection bool
 
 	// The rest is the terminal's own look, filled in by rebuildTerminalLook: the
 	// color of its text, the words it colors, and a number that changes with the
@@ -161,6 +177,8 @@ var darkPalette = palette{
 	muted: gfx.RGB(158, 168, 182),
 	faint: gfx.RGB(113, 124, 140),
 
+	focus: gfx.RGB(113, 124, 140),
+
 	accent:     gfx.RGB(226, 231, 238),
 	accentHot:  gfx.RGB(255, 255, 255),
 	accentSoft: gfx.RGB(44, 50, 60),
@@ -173,7 +191,7 @@ var darkPalette = palette{
 	cursor: gfx.RGB(226, 231, 238),
 	termFG: gfx.RGB(226, 231, 238),
 	ansi: [16][3]uint8{
-		{84, 82, 78}, {240, 120, 120}, {98, 206, 136}, {232, 192, 72},
+		{11, 14, 19}, {240, 120, 120}, {98, 206, 136}, {232, 192, 72},
 		{110, 160, 240}, {198, 140, 230}, {88, 200, 210}, {218, 215, 209},
 		{122, 118, 111}, {255, 150, 150}, {140, 230, 168}, {245, 214, 110},
 		{150, 190, 255}, {222, 170, 248}, {130, 224, 232}, {240, 238, 233},
@@ -204,6 +222,8 @@ var lightPalette = palette{
 	text:  gfx.RGB(38, 38, 42),
 	muted: gfx.RGB(94, 94, 100),
 	faint: gfx.RGB(134, 134, 140),
+
+	focus: gfx.RGB(134, 134, 140),
 
 	accent:     gfx.RGB(38, 38, 42),
 	accentHot:  gfx.RGB(0, 0, 0),
@@ -246,25 +266,65 @@ type radii struct {
 	surface float32 // a dialog or a large panel
 }
 
-var metrics, radius = workbenchMetrics(1)
+var metrics, radius = workbenchMetrics(1, cornersRounded)
 
 // barTitleSize is the size of the name in a pane's bar. It follows the interface
 // text size, as every text the window paints does.
 var barTitleSize = float32(13)
 
-func workbenchMetrics(scale float32) (gfx.Metrics, radii) {
+func workbenchMetrics(scale float32, corners cornerStyle) (gfx.Metrics, radii) {
 	m := gfx.DefaultMetrics()
 	m.FontSizeS *= scale
 	m.FontSizeM *= scale
 	m.FontSizeL *= scale
+	if corners == cornersSquare {
+		m.RadiusControl, m.RadiusSurface = 0, 0
+	}
 	return m, radii{item: m.RadiusItem(), control: m.RadiusControl, popup: m.RadiusPopup(), surface: m.RadiusSurface}
 }
 
-// applyTextMetrics rebuilds the size tokens every component paints with, for a
-// scale the user has just chosen. Everything that follows the metrics or the
-// tokens derived from them changes in the next paint; nothing cached survives.
-func applyTextMetrics(scale float32) {
-	metrics, radius = workbenchMetrics(scale)
+// cornerPx is a corner the workbench draws at a radius of its own, a card or a
+// chip's box that no framework token names: px as designed, or square when the
+// user chose square corners. Pills, dots and hairlines keep their literal radius;
+// they are shapes, not corners.
+func cornerPx(px float32) float32 {
+	if radius.control == 0 {
+		return 0
+	}
+	return px
+}
+
+// cornerStyle is whether the window's corners are rounded or square. Square
+// zeroes the framework's radius tokens, and everything derived from them with
+// it, so no control, row or card keeps a rounded corner.
+type cornerStyle uint8
+
+const (
+	cornersRounded cornerStyle = iota // the default
+	cornersSquare
+)
+
+// saved is the style as the state file keeps it: the default as nothing.
+func (c cornerStyle) saved() string {
+	if c == cornersSquare {
+		return "square"
+	}
+	return ""
+}
+
+func cornerStyleFromString(value string) cornerStyle {
+	if value == "square" {
+		return cornersSquare
+	}
+	return cornersRounded
+}
+
+// applyMetrics rebuilds the size and corner tokens every component paints with,
+// for a text scale and corner style the user has just chosen. Everything that
+// follows the metrics or the tokens derived from them changes in the next paint;
+// nothing cached survives.
+func applyMetrics(scale float32, corners cornerStyle) {
+	metrics, radius = workbenchMetrics(scale, corners)
 	barTitleSize = 13 * scale
 	aiSizes = aiTextMetricsAt(metrics)
 }
@@ -291,6 +351,9 @@ func (pal *palette) theme() gfx.Theme {
 	theme.Primary = pal.accent
 	theme.PrimaryForeground = pal.onAccent
 	theme.Selection = gfx.RGB(pal.ansi[4][0], pal.ansi[4][1], pal.ansi[4][2])
+	if pal.customApplicationColors {
+		theme.Selection = pal.accent
+	}
 	theme.Selection.Alpha = 0.30
 	if !pal.dark {
 		theme.Selection.Alpha = 0.22
@@ -300,10 +363,10 @@ func (pal *palette) theme() gfx.Theme {
 	theme.SecondaryForeground = pal.text
 	theme.Accent = pal.surfaceHot
 	theme.AccentForeground = pal.text
-	theme.Ring = pal.accent
+	theme.Ring = pal.focus
 	theme.Success = pal.success
 	theme.Danger = pal.danger
-	if pal.dark {
+	if pal.dark && !pal.customApplicationColors {
 		theme.Input = gfx.Color{Red: 1, Green: 1, Blue: 1, Alpha: 0.16}
 	} else {
 		theme.Input = pal.line

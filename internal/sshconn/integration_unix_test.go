@@ -15,6 +15,7 @@ import (
 	"github.com/creack/pty"
 	"golang.org/x/crypto/ssh"
 	"motty/internal/localshell"
+	"motty/internal/shellkind"
 	"motty/internal/term"
 )
 
@@ -62,8 +63,13 @@ func TestIntegrationRealSSHPTYTracksCD(t *testing.T) {
 				}
 				server.command = func(command string, channel ssh.Channel) {
 					defer channel.Close()
-					if command == shellProbe {
-						io.WriteString(channel, "\x1emotty-shell:"+program+"\x1f\nmotty-shell:\n")
+					switch command {
+					case shellProbe:
+						io.WriteString(channel, "motty-shell:\n")
+						channel.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
+						return
+					case shellIntegrationProbe:
+						io.WriteString(channel, "\x1emotty-shell:"+program+"\x1f\n")
 						channel.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
 						return
 					}
@@ -141,12 +147,26 @@ func TestIntegrationRealSSHPTYTracksCD(t *testing.T) {
 // first-prompt-erase tests. Several shells can run over it one after another.
 func integrationPTYServer(t *testing.T, name, program string) *harness {
 	t.Helper()
+	return integrationPTYServerWithProfile(t, name, program, "")
+}
+
+// integrationPTYServerWithProfile is integrationPTYServer with profile text
+// appended to the shell's login startup file, for a test that needs shell state
+// such as an alias at startup.
+func integrationPTYServerWithProfile(t *testing.T, name, program, profile string) *harness {
+	t.Helper()
 	home := t.TempDir()
 	// A .zshrc keeps zsh-newuser-install quiet: with an empty home it comes up
 	// before the first prompt and consumes the first character of the lines
 	// the test types ahead, which would mangle them.
-	if err := os.WriteFile(filepath.Join(home, ".zshrc"), []byte("# test\n"), 0600); err != nil {
-		t.Fatal(err)
+	startup, content := ".bash_profile", profile
+	if name == "zsh" {
+		startup, content = ".zshrc", "# test\n"+profile
+	}
+	if content != "" {
+		if err := os.WriteFile(filepath.Join(home, startup), []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
 	}
 	server := startServer(t, func(server *testServer) {
 		server.password = "secret"
@@ -187,8 +207,13 @@ func integrationPTYServer(t *testing.T, name, program string) *harness {
 		}
 		server.command = func(command string, channel ssh.Channel) {
 			defer channel.Close()
-			if command == shellProbe {
-				io.WriteString(channel, "\x1emotty-shell:"+program+"\x1f\nmotty-shell:\n")
+			switch command {
+			case shellProbe:
+				io.WriteString(channel, "motty-shell:\n")
+				channel.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
+				return
+			case shellIntegrationProbe:
+				io.WriteString(channel, "\x1emotty-shell:"+program+"\x1f\n")
 				channel.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
 				return
 			}
@@ -368,6 +393,85 @@ func TestIntegrationFirstPromptEraseSurvivesVenvSnapshotRestore(t *testing.T) {
 	}
 }
 
+// TestIntegrationFirstPromptSurvivesResizeBeforeRedraw verifies issue #1642 end
+// to end on real Bash and Zsh PTYs: when the login shell prints its initial
+// prompt, the activation line's echo is hidden up to IntegrationReadyMarker,
+// and the terminal resizes before typing at the first integrated prompt, the
+// echoed input must not wipe the prompt off the row.
+func TestIntegrationFirstPromptSurvivesResizeBeforeRedraw(t *testing.T) {
+	for _, name := range []string{"bash", "zsh"} {
+		t.Run(name, func(t *testing.T) {
+			program, err := exec.LookPath(name)
+			if err != nil {
+				t.Skipf("%s unavailable: %v", name, err)
+			}
+			h := integrationPTYServer(t, name, program)
+			w := openShellWith(t, h, ShellConfig{Cols: 80, Rows: 24})
+			screen := term.New(80, 24, 100)
+			const token = "first-prompt-resize"
+			screen.SetPromptToken(token)
+
+			// Wait for the pre-injection login prompt so the screen cursor stands
+			// past column zero, matching a newly opened SSH terminal.
+			consumed := 0
+			w.until("initial login prompt", func(out string) bool {
+				screen.Write([]byte(out[consumed:]))
+				consumed = len(out)
+				return screen.Cursor().X > 0
+			})
+
+			path, _ := h.conn.ProbeShell(context.Background())
+			line, err := h.conn.UploadIntegration(context.Background(), path, token, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			suppressFrom := consumed
+			marker := string(IntegrationReadyMarker(token))
+			ready := 0
+			screen.SetPromptReady(func() { ready++ })
+			w.shell.Write([]byte(line))
+			fedAfterMarker := 0
+			w.until("first integrated prompt", func(out string) bool {
+				idx := strings.Index(out[suppressFrom:], marker)
+				if idx < 0 {
+					return false
+				}
+				after := out[suppressFrom+idx+len(marker):]
+				if len(after) > fedAfterMarker {
+					screen.Write([]byte(after[fedAfterMarker:]))
+					fedAfterMarker = len(after)
+				}
+				consumed = len(out)
+				return ready > 0
+			})
+
+			promptRow := screen.Cursor().Y
+			promptText := strings.TrimRight(screen.RowText(promptRow), " ")
+			if promptText == "" {
+				t.Fatalf("expected non-empty prompt before resize, got row %q", screen.RowText(promptRow))
+			}
+
+			// Resize the terminal screen before the shell redraws, then type "docker".
+			screen.Resize(60, 24)
+			w.shell.Write([]byte("docker"))
+			w.until("echoed docker", func(out string) bool {
+				if len(out) > consumed {
+					screen.Write([]byte(out[consumed:]))
+					consumed = len(out)
+				}
+				return strings.Contains(screen.RowText(screen.Cursor().Y), "docker")
+			})
+			gotRow := screen.RowText(screen.Cursor().Y)
+			if !strings.HasPrefix(gotRow, promptText) {
+				t.Fatalf("typing after resize wiped the prompt: got row %q, want prefix %q", gotRow, promptText)
+			}
+
+			w.shell.Write([]byte("\x15exit\r"))
+			w.waitDone()
+		})
+	}
+}
+
 func TestIntegrationReportsRealShellDirectoriesWithoutChangingProfiles(t *testing.T) {
 	for _, name := range []string{"bash", "zsh"} {
 		t.Run(name, func(t *testing.T) {
@@ -391,6 +495,9 @@ func TestIntegrationReportsRealShellDirectoriesWithoutChangingProfiles(t *testin
 				file = ".zshrc"
 				profile += "PS1='user-prompt> '; precmd() { printf 'user-hook\\n'; }\n"
 			}
+			// The startup's own cleanup of its private directory must not run a
+			// user alias for rm; the alias only prints a marker (issue #1814).
+			profile += "alias rm='printf \"rm-alias-fired\\n\"'\n"
 			profilePath := filepath.Join(home, file)
 			if err := os.WriteFile(profilePath, []byte(profile), 0600); err != nil {
 				t.Fatal(err)
@@ -430,6 +537,12 @@ func TestIntegrationReportsRealShellDirectoriesWithoutChangingProfiles(t *testin
 			await("initial ready prompt", func() bool { return ready > 0 })
 			if reportedHome != home {
 				t.Fatalf("reported home = %q, want %q", reportedHome, home)
+			}
+			// The first prompt of a shell Motty starts is on a fresh line. Zsh's
+			// PROMPT_SP mark would be sized by the width the shell started with and
+			// leave a stray "%" when the pane is narrower by the time it arrives.
+			if strings.Contains(output, "\x1b[7m%") {
+				t.Fatalf("first prompt printed the PROMPT_SP mark: %q", output)
 			}
 			beforeReady := ready
 			shell.Write([]byte("false\r"))
@@ -487,6 +600,9 @@ func TestIntegrationReportsRealShellDirectoriesWithoutChangingProfiles(t *testin
 			}
 			if data, err := os.ReadFile(profilePath); err != nil || string(data) != profile {
 				t.Fatalf("profile changed: %q, %v", data, err)
+			}
+			if strings.Contains(output, "rm-alias-fired") {
+				t.Fatalf("the startup cleanup ran the user's rm alias: %q", output)
 			}
 			if files, err := os.ReadDir(runtimeDir); err != nil || len(files) != 0 {
 				t.Fatalf("session files leaked: %v, %v", files, err)
@@ -914,4 +1030,405 @@ func checkExportedPromptCommand(t *testing.T, profile string) {
 	case <-time.After(8 * time.Second):
 		t.Fatal("the shell did not exit")
 	}
+}
+
+// A site audit hook can make PROMPT_COMMAND readonly (issue #1031). The folder
+// must still be reported for every prompt, and the audit hook must keep running.
+func TestIntegrationReadonlyPromptCommandStillReportsFolders(t *testing.T) {
+	program, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("bash unavailable")
+	}
+	home, runtimeDir := t.TempDir(), t.TempDir()
+	target := filepath.Join(home, "opt dir")
+	if err := os.Mkdir(target, 0700); err != nil {
+		t.Fatal(err)
+	}
+	profile := "PS1='user-prompt> '\nPROMPT_COMMAND='printf \"audit-hook\\n\"'\nreadonly PROMPT_COMMAND\n"
+	if err := os.WriteFile(filepath.Join(home, ".bash_profile"), []byte(profile), 0600); err != nil {
+		t.Fatal(err)
+	}
+	shell, err := localshell.Start(localshell.Config{
+		Shell: "/bin/sh", Args: []string{"-c", integrationScript(program, "readonly-token"), "sh", program}, Dir: home,
+		Env:  []string{"HOME=" + home, "SHELL=" + program, "TMPDIR=" + runtimeDir, "LANG=en_US.UTF-8"},
+		Cols: 120, Rows: 24,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(shell.Close)
+	screen := term.New(120, 24, 0)
+	screen.SetPromptToken("readonly-token")
+	var folders []string
+	screen.SetCwdReport(func(cwd term.Cwd) { folders = append(folders, cwd.Path) })
+	output := ""
+	await := func(what string, done func() bool) {
+		t.Helper()
+		deadline := time.Now().Add(8 * time.Second)
+		for time.Now().Before(deadline) {
+			data := shell.Drain(nil)
+			output += string(data)
+			screen.Write(data)
+			if done() {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatalf("waiting for %s (folders %q): %q", what, folders, output)
+	}
+	reported := func(directory string) bool {
+		for _, folder := range folders {
+			if folder == directory || strings.HasSuffix(folder, directory) {
+				return true
+			}
+		}
+		return false
+	}
+	await("first folder", func() bool { return len(folders) > 0 })
+	shell.Write([]byte("cd 'opt dir'\r"))
+	await("folder after cd", func() bool { return reported("/opt dir") })
+	if !strings.Contains(output, "audit-hook\r\n") {
+		t.Fatalf("the readonly PROMPT_COMMAND stopped running: %q", output)
+	}
+	if strings.Contains(output, "readonly variable") {
+		t.Fatalf("the integration assigned to the readonly PROMPT_COMMAND: %q", output)
+	}
+}
+
+// A server whose login shell is nushell must be probed as Nushell and refused
+// by UploadIntegration rather than receiving bash/zsh integration syntax.
+func TestProbeShellRealNushell(t *testing.T) {
+	program, err := exec.LookPath("nu")
+	if err != nil {
+		t.Skip("nu unavailable")
+	}
+	home := t.TempDir()
+	server := startServer(t, func(server *testServer) {
+		server.password, server.shell = "secret", echoShell
+		server.version = "SSH-2.0-OpenSSH_9.6"
+		server.command = func(command string, channel ssh.Channel) {
+			defer channel.Close()
+			cmd := exec.Command(program, "-c", command)
+			cmd.Env = append(os.Environ(), "HOME="+home, "SHELL=/bin/bash")
+			cmd.Stdout = channel
+			cmd.Stderr = channel
+			status := uint32(0)
+			if err := cmd.Run(); err != nil {
+				status = 1
+			}
+			_, _ = channel.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{status}))
+		}
+	})
+	h := connect(t, server)
+	w := openShellWith(t, h, ShellConfig{Cols: 80, Rows: 24})
+	w.until("welcome", func(output string) bool { return strings.Contains(output, "welcome") })
+	path, kind := h.conn.ProbeShell(context.Background())
+	if kind != shellkind.Nushell {
+		t.Fatalf("ProbeShell = (%q, %v), want kind %v", path, kind, shellkind.Nushell)
+	}
+	if _, err := h.conn.UploadIntegration(context.Background(), path, "nu-token", ""); err == nil {
+		t.Fatalf("UploadIntegration(%q) succeeded, want refusal for nushell", path)
+	}
+}
+
+// The integration activation line deletes its private directory from inside the
+// user's running shell, where an rm alias or function stands in for the real
+// command and leaves the directory behind (issue #1814).
+func TestIntegrationActivationBypassesUserRmAliases(t *testing.T) {
+	for _, name := range []string{"bash", "zsh"} {
+		t.Run(name, func(t *testing.T) {
+			program, err := exec.LookPath(name)
+			if err != nil {
+				t.Skipf("%s unavailable", name)
+			}
+			const marker = "rm-alias-fired"
+			h := integrationPTYServerWithProfile(t, name, program, "alias rm='printf \""+marker+"\\n\"'\n")
+			s := startIntegratedShell(t, h, "alias-token", "")
+			if strings.Contains(s.output, marker) {
+				t.Fatalf("the activation line ran the user's rm alias: %q", s.output)
+			}
+			s.w.shell.Write([]byte("exit\r"))
+			s.w.waitDone()
+		})
+	}
+}
+
+// Powerlevel10k and similar Zsh themes reorder precmd_functions to run last and
+// rebuild PROMPT from scratch on every prompt, wiping out the OSC 133;B suffix
+// Motty appends to PS1 from the second prompt onward (issue #1445). The
+// zle-line-init fallback must keep reporting 133;B for primary prompts without
+// duplicating it on plain prompts, firing on PS2/vared, or breaking existing
+// zle-line-init hooks.
+func TestIntegrationZshPromptReadySurvivesThemeRebuildingPrompt(t *testing.T) {
+	program, err := exec.LookPath("zsh")
+	if err != nil {
+		t.Skipf("zsh unavailable: %v", err)
+	}
+
+	t.Run("p10k-local-startup", func(t *testing.T) {
+		home, runtimeDir := t.TempDir(), t.TempDir()
+		profile := `typeset -ga precmd_functions
+_p9k_wrapped=0
+_p9k_precmd() {
+    if (( ! _p9k_wrapped )); then
+        _p9k_wrapped=1
+        zmodload zsh/zleparameter 2>/dev/null
+        if (( $+widgets[zle-line-init] )); then
+            zle -A zle-line-init ._p9k_orig_zle-line-init
+            _p9k_widget_zle_line_init() { zle ._p9k_orig_zle-line-init -- "$@"; }
+            zle -N zle-line-init _p9k_widget_zle_line_init
+        fi
+    fi
+    PROMPT=$'~/repo\n> '
+    RPROMPT='12:00:00'
+    precmd_functions=(${(@)precmd_functions:#_p9k_precmd} _p9k_precmd)
+}
+precmd_functions+=(_p9k_precmd)
+`
+		if err := os.WriteFile(filepath.Join(home, ".zshrc"), []byte(profile), 0600); err != nil {
+			t.Fatal(err)
+		}
+		shell, err := localshell.Start(localshell.Config{
+			Shell: "/bin/sh", Args: IntegrationArgs(program, "p10k-local-token"), Dir: home,
+			Env:  []string{"HOME=" + home, "ZDOTDIR=" + home, "SHELL=" + program, "TMPDIR=" + runtimeDir, "TERM=xterm-256color", "LANG=en_US.UTF-8"},
+			Cols: 120, Rows: 24,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(shell.Close)
+		screen := term.New(120, 24, 100)
+		screen.SetPromptToken("p10k-local-token")
+		ready, output := 0, ""
+		screen.SetPromptReady(func() { ready++ })
+		await := func(what string, done func() bool) {
+			t.Helper()
+			deadline := time.Now().Add(8 * time.Second)
+			for time.Now().Before(deadline) {
+				data := shell.Drain(nil)
+				output += string(data)
+				screen.Write(data)
+				if done() {
+					return
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			t.Fatalf("waiting for %s (ready=%d): %q", what, ready, output)
+		}
+		settle := func() {
+			time.Sleep(150 * time.Millisecond)
+			data := shell.Drain(nil)
+			output += string(data)
+			screen.Write(data)
+		}
+
+		await("first prompt", func() bool { return ready >= 1 })
+		settle()
+		if ready != 1 {
+			t.Fatalf("first prompt ready count = %d, want 1", ready)
+		}
+
+		// Second prompt: _p9k_precmd now runs after __motty_report and wipes PS1.
+		shell.Write([]byte("echo cmd-one\r"))
+		await("second prompt after theme rebuilt PROMPT", func() bool {
+			return ready >= 2 && strings.Contains(output, "cmd-one\r\n")
+		})
+		settle()
+		if ready != 2 {
+			t.Fatalf("second prompt ready count = %d, want 2", ready)
+		}
+		if !screen.AtPrompt() {
+			t.Fatal("screen.AtPrompt() = false on second prompt")
+		}
+		// Verify 133;B landed at the exact start of user input (after "> "),
+		// even with a multiline prompt and RPROMPT.
+		shell.Write([]byte("git st"))
+		await("echoed input on second prompt", func() bool {
+			return strings.Contains(screen.RowText(screen.Cursor().Y), "> git st")
+		})
+		cursor := screen.Cursor()
+		if moves, ok := screen.InputMove(term.Position{Row: cursor.Y, Column: 2}); !ok || moves != -6 {
+			t.Fatalf("InputMove to input start on second prompt = (%d, %v), want (-6, true); row=%q cursor=%+v", moves, ok, screen.RowText(cursor.Y), cursor)
+		}
+		shell.Write([]byte("\x15")) // Ctrl+U clears the typed text
+
+		// PS2 continuation prompt (CONTEXT=cont) must NOT emit 133;B.
+		beforePS2 := ready
+		shell.Write([]byte("echo \"multi\r"))
+		await("PS2 continuation prompt", func() bool { return strings.Contains(output, "dquote>") })
+		settle()
+		if ready != beforePS2 {
+			t.Fatalf("PS2 continuation emitted PromptReady: ready=%d, want %d", ready, beforePS2)
+		}
+		shell.Write([]byte("line\"\r"))
+		await("third prompt after PS2", func() bool { return ready >= beforePS2+1 && strings.Contains(output, "line\r\n") })
+		settle()
+		if ready != beforePS2+1 {
+			t.Fatalf("third prompt ready count = %d, want %d", ready, beforePS2+1)
+		}
+
+		// vared (CONTEXT=vared) must NOT emit 133;B either.
+		beforeVared := ready
+		shell.Write([]byte("foo=bar; vared foo\r"))
+		await("vared editor", func() bool { return strings.Contains(screen.RowText(screen.Cursor().Y), "bar") })
+		settle()
+		if ready != beforeVared {
+			t.Fatalf("vared emitted PromptReady: ready=%d, want %d", ready, beforeVared)
+		}
+		shell.Write([]byte("\r"))
+		await("fourth prompt after vared", func() bool { return ready >= beforeVared+1 })
+		settle()
+		if ready != beforeVared+1 {
+			t.Fatalf("fourth prompt ready count = %d, want %d", ready, beforeVared+1)
+		}
+
+		shell.Write([]byte("exit 0\r"))
+		select {
+		case <-shell.Done():
+		case <-time.After(8 * time.Second):
+			t.Fatal("integrated zsh did not exit")
+		}
+		if files, err := os.ReadDir(runtimeDir); err != nil || len(files) != 0 {
+			t.Fatalf("session files leaked: %v, %v", files, err)
+		}
+	})
+
+	t.Run("p10k-ssh-injection-preserves-user-zle-line-init", func(t *testing.T) {
+		profile := `user_line_init() { printf '[USER_INIT:%s]' "$WIDGET"; }
+zle -N zle-line-init user_line_init
+typeset -ga precmd_functions
+_theme_precmd() {
+    PROMPT='> '
+    precmd_functions=(${(@)precmd_functions:#_theme_precmd} _theme_precmd)
+}
+precmd_functions+=(_theme_precmd)
+`
+		h := integrationPTYServerWithProfile(t, "zsh", program, profile)
+		s := startIntegratedShell(t, h, "p10k-ssh-token", "")
+		rest1 := s.nextPrompt(t, "second SSH prompt after theme rebuilt PROMPT", "echo ssh-one")
+		if !strings.Contains(rest1, "[USER_INIT:zle-line-init]") {
+			t.Fatalf("user zle-line-init did not run with preserved $WIDGET on second prompt: %q", rest1)
+		}
+		rest2 := s.nextPrompt(t, "third SSH prompt", "echo ssh-two")
+		if !strings.Contains(rest2, "[USER_INIT:zle-line-init]") {
+			t.Fatalf("user zle-line-init did not run on third prompt: %q", rest2)
+		}
+		s.w.shell.Write([]byte("exit\r"))
+		s.w.waitDone()
+	})
+
+	t.Run("add-zle-hook-widget-and-no-unset", func(t *testing.T) {
+		home, runtimeDir := t.TempDir(), t.TempDir()
+		profile := `autoload -Uz add-zle-hook-widget
+my_azhw_init() { printf '[AZHW_INIT]'; }
+add-zle-hook-widget line-init my_azhw_init
+typeset -ga precmd_functions
+_theme_precmd() {
+    PROMPT='> '
+    precmd_functions=(${(@)precmd_functions:#_theme_precmd} _theme_precmd)
+}
+precmd_functions+=(_theme_precmd)
+setopt NO_UNSET
+`
+		if err := os.WriteFile(filepath.Join(home, ".zshrc"), []byte(profile), 0600); err != nil {
+			t.Fatal(err)
+		}
+		shell, err := localshell.Start(localshell.Config{
+			Shell: "/bin/sh", Args: IntegrationArgs(program, "azhw-token"), Dir: home,
+			Env:  []string{"HOME=" + home, "ZDOTDIR=" + home, "SHELL=" + program, "TMPDIR=" + runtimeDir, "TERM=xterm-256color", "LANG=en_US.UTF-8"},
+			Cols: 120, Rows: 24,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(shell.Close)
+		screen := term.New(120, 24, 0)
+		screen.SetPromptToken("azhw-token")
+		ready, output := 0, ""
+		screen.SetPromptReady(func() { ready++ })
+		await := func(what string, done func() bool) {
+			t.Helper()
+			deadline := time.Now().Add(8 * time.Second)
+			for time.Now().Before(deadline) {
+				data := shell.Drain(nil)
+				output += string(data)
+				screen.Write(data)
+				if done() {
+					return
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			t.Fatalf("waiting for %s (ready=%d): %q", what, ready, output)
+		}
+		await("first prompt", func() bool { return ready >= 1 })
+		shell.Write([]byte("echo one\r"))
+		await("second prompt", func() bool { return ready >= 2 && strings.Contains(output, "one\r\n") })
+		shell.Write([]byte("echo two\r"))
+		await("third prompt", func() bool { return ready >= 3 && strings.Contains(output, "two\r\n") })
+		if got := strings.Count(output, "[AZHW_INIT]"); got < 3 {
+			t.Fatalf("add-zle-hook-widget hook ran %d time(s), want >= 3: %q", got, output)
+		}
+		if strings.Contains(output, "parameter not set") {
+			t.Fatalf("NO_UNSET error in output: %q", output)
+		}
+		shell.Write([]byte("exit 0\r"))
+		select {
+		case <-shell.Done():
+		case <-time.After(8 * time.Second):
+			t.Fatal("integrated zsh did not exit")
+		}
+	})
+
+	t.Run("plain-prompt-does-not-duplicate-prompt-ready", func(t *testing.T) {
+		home, runtimeDir := t.TempDir(), t.TempDir()
+		if err := os.WriteFile(filepath.Join(home, ".zshrc"), []byte("PS1='plain$ '\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		shell, err := localshell.Start(localshell.Config{
+			Shell: "/bin/sh", Args: IntegrationArgs(program, "plain-token"), Dir: home,
+			Env:  []string{"HOME=" + home, "ZDOTDIR=" + home, "SHELL=" + program, "TMPDIR=" + runtimeDir, "TERM=xterm-256color", "LANG=en_US.UTF-8"},
+			Cols: 120, Rows: 24,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(shell.Close)
+		screen := term.New(120, 24, 0)
+		screen.SetPromptToken("plain-token")
+		ready, output := 0, ""
+		screen.SetPromptReady(func() { ready++ })
+		await := func(what string, done func() bool) {
+			t.Helper()
+			deadline := time.Now().Add(8 * time.Second)
+			for time.Now().Before(deadline) {
+				data := shell.Drain(nil)
+				output += string(data)
+				screen.Write(data)
+				if done() {
+					return
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			t.Fatalf("waiting for %s (ready=%d): %q", what, ready, output)
+		}
+		await("first prompt", func() bool { return ready >= 1 })
+		time.Sleep(150 * time.Millisecond)
+		screen.Write(shell.Drain(nil))
+		if ready != 1 {
+			t.Fatalf("first plain prompt emitted PromptReady %d times, want 1", ready)
+		}
+		shell.Write([]byte("echo ok\r"))
+		await("second prompt", func() bool { return ready >= 2 && strings.Contains(output, "ok\r\n") })
+		time.Sleep(150 * time.Millisecond)
+		screen.Write(shell.Drain(nil))
+		if ready != 2 {
+			t.Fatalf("second plain prompt emitted PromptReady %d times total, want 2", ready)
+		}
+		shell.Write([]byte("exit 0\r"))
+		select {
+		case <-shell.Done():
+		case <-time.After(8 * time.Second):
+			t.Fatal("integrated zsh did not exit")
+		}
+	})
 }

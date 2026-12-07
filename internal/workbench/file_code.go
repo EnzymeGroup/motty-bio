@@ -9,10 +9,12 @@ import (
 	"unicode/utf8"
 
 	"github.com/vivaui/viva/app"
+	"github.com/vivaui/viva/base"
 	"github.com/vivaui/viva/components"
 	"github.com/vivaui/viva/gfx"
 	"github.com/vivaui/viva/text"
 	"github.com/vivaui/viva/text/find"
+	"motty/internal/configformat"
 	"motty/internal/i18n"
 )
 
@@ -49,6 +51,7 @@ const codeBarLayer = uint16(100)
 type documentEditing struct {
 	options text.CodeOptions
 	noWrap  bool
+	folds   documentFolds
 
 	find      find.Session
 	findOpen  bool
@@ -65,7 +68,9 @@ type documentEditing struct {
 	// when its hit first exists.
 	focus gfx.ID
 
-	findInput, replaceInput, goInput app.TextInput
+	findInput, replaceInput, goInput    app.TextInput
+	findScroll, replaceScroll, goScroll base.InputScroll
+	findBlink, replaceBlink, goBlink    components.CaretBlink
 }
 
 // codeLanguageRules is what the editor needs of a language: how it comments a
@@ -175,6 +180,7 @@ func (d *fileDocument) loadEditor(value string) {
 	d.editor.SetSelection(text.Range{})
 	d.edit.options = codeOptionsFor(d.name, value)
 	d.editor.SetCode(d.edit.options)
+	d.edit.folds.reset(configformat.DetectKind(editingLanguage(d.name)))
 	d.ui.code = components.CodeEditor{}
 	d.edit.notice = ""
 }
@@ -208,6 +214,12 @@ func (d *fileDocument) paintCodeEditor(canvas *gfx.Canvas, theme gfx.Theme, boun
 		Language: documentLanguage(d.name), Highlight: d.ui.highlighter,
 		ScrollbarID: hitDocumentScroll, HorizontalScrollbarID: hitDocumentEditorScrollX,
 	}
+	d.edit.folds.sync(value)
+	if folded, markers := d.edit.folds.snapshotData(code); len(markers) > 0 {
+		snapshot.FoldGutter = true
+		snapshot.FoldedLines = folded
+		snapshot.FoldMarkers = markers
+	}
 	if marked, ok := d.editor.Composition(); ok {
 		snapshot.CompositionStart, snapshot.CompositionEnd = d.editor.ByteOffset(marked.Start), d.editor.ByteOffset(marked.End)
 	}
@@ -231,15 +243,19 @@ func (d *fileDocument) paintCodeEditor(canvas *gfx.Canvas, theme gfx.Theme, boun
 }
 
 // editorField is the snapshot of a one-line field of a bar, backed by editor.
-func editorField(canvas *gfx.Canvas, id gfx.ID, label, placeholder string, editor *text.Editor, readOnly bool) components.InputSnapshot {
+func editorField(canvas *gfx.Canvas, id gfx.ID, label, placeholder string, editor *text.Editor, scroll *base.InputScroll, blink *components.CaretBlink, readOnly bool) components.InputSnapshot {
 	value := editor.String()
 	focused := canvas.Focused() == id
+	if !focused && blink != nil {
+		blink.Rest()
+	}
 	selection := editor.Selection()
 	snapshot := components.InputSnapshot{
 		ID: id, Label: label, Placeholder: placeholder, Value: value, ReadOnly: readOnly,
-		Focused: focused, PlatformEditing: focused && value != "", NavigationKeys: false,
-		ShowCaret: focused && selection.Start == selection.End,
+		Focused: focused, HideEditorText: true, NavigationKeys: false,
+		ShowCaret: focused && selection.Start == selection.End && !readOnly,
 		Caret:     editor.ByteOffset(editor.Caret()), SelectionStart: editor.ByteOffset(selection.Start), SelectionEnd: editor.ByteOffset(selection.End),
+		Blink: blink, Scroll: scroll,
 	}
 	if marked, ok := editor.Composition(); ok {
 		snapshot.CompositionStart, snapshot.CompositionEnd = editor.ByteOffset(marked.Start), editor.ByteOffset(marked.End)
@@ -268,10 +284,10 @@ func (d *fileDocument) paintFindBar(canvas *gfx.Canvas, theme gfx.Theme, area gf
 		status = fmt.Sprintf(code.FindCountFmt, current, total)
 	}
 	snapshot := components.FindBarSnapshot{
-		Find:        editorField(canvas, hitDocumentFind, code.FindLabel, code.FindPlaceholder, &session.Query, false),
-		Replacement: editorField(canvas, hitDocumentReplace, code.ReplaceLabel, code.ReplacePlaceholder, &session.Replacement, readOnly),
-		Replacing:   edit.replacing,
-		PreviousID:  hitDocumentFindPrevious, NextID: hitDocumentFindNext, CloseID: hitDocumentFindClose,
+		Find:        editorField(canvas, hitDocumentFind, code.FindLabel, code.FindPlaceholder, &session.Query, &edit.findScroll, &edit.findBlink, false),
+		Replacement: editorField(canvas, hitDocumentReplace, code.ReplaceLabel, code.ReplacePlaceholder, &session.Replacement, &edit.replaceScroll, &edit.replaceBlink, readOnly),
+		Replacing:   edit.replacing, CompactReplacement: true,
+		PreviousID: hitDocumentFindPrevious, NextID: hitDocumentFindNext, CloseID: hitDocumentFindClose,
 		MatchCaseID: hitDocumentFindCase, WholeWordID: hitDocumentFindWord, RegexpID: hitDocumentFindRegexp,
 		ToggleReplaceID: hitDocumentFindToggle, ReplaceOneID: hitDocumentReplaceOne, ReplaceAllID: hitDocumentReplaceAll,
 		MatchCase: session.Options.CaseSensitive, WholeWord: session.Options.WholeWord, Regexp: session.Options.Regexp,
@@ -302,7 +318,7 @@ func (d *fileDocument) paintGoToLine(canvas *gfx.Canvas, theme gfx.Theme, area g
 	area.X = area.X + max(0, d.ui.editorBounds.Width-16-14-area.Width)
 	canvas.PushLayer(codeBarLayer)
 	components.PaintGoToLine(canvas, theme, area, components.GoToLineSnapshot{
-		Input:   editorField(canvas, hitDocumentGoTo, code.GoToLineLabel, fmt.Sprintf(code.GoToLinePlaceholderFmt, lines), &d.edit.goEditor, false),
+		Input:   editorField(canvas, hitDocumentGoTo, code.GoToLineLabel, fmt.Sprintf(code.GoToLinePlaceholderFmt, lines), &d.edit.goEditor, &d.edit.goScroll, &d.edit.goBlink, false),
 		Invalid: d.edit.goInvalid,
 	})
 	canvas.PopLayer()
@@ -332,6 +348,7 @@ func (d *fileDocument) openFind(replacing bool) {
 		seed := d.editor.String()[d.editor.ByteOffset(selection.Start):d.editor.ByteOffset(selection.End)]
 		if !strings.ContainsAny(seed, "\r\n") {
 			edit.find.Query = *text.NewEditor(seed)
+			edit.findScroll.Rest()
 		}
 	}
 	edit.find.Query.SetSelection(text.Range{End: edit.find.Query.RuneCount()})
@@ -354,6 +371,7 @@ func (d *fileDocument) openGoToLine() {
 	d.edit.goOpen = true
 	d.edit.goInvalid = false
 	d.edit.goEditor = text.Editor{}
+	d.edit.goScroll.Rest()
 	d.edit.focus = hitDocumentGoTo
 }
 
@@ -368,6 +386,7 @@ func (d *fileDocument) goToLine() gfx.EventResult {
 		return gfx.EventResult{Handled: true, Repaint: true}
 	}
 	offset := text.OffsetAt(value, text.Position{Line: line - 1, Column: max(column-1, 0)})
+	d.unfoldContainingOffset(offset)
 	d.editor.MoveTo(d.editor.RuneIndex(offset), false)
 	d.ui.code.Reveal(offset)
 	d.edit.goOpen = false
@@ -403,7 +422,9 @@ func (d *fileDocument) stepFind(forward bool) gfx.EventResult {
 	}
 	d.edit.find.Update(d.editor.String())
 	if d.edit.find.Step(&d.editor, forward) {
-		d.ui.code.Reveal(d.editor.ByteOffset(d.editor.Caret()))
+		offset := d.editor.ByteOffset(d.editor.Caret())
+		d.unfoldContainingOffset(offset)
+		d.ui.code.Reveal(offset)
 	}
 	return gfx.EventResult{Handled: true, Repaint: true}
 }
@@ -414,7 +435,9 @@ func (d *fileDocument) queryChanged() {
 	d.edit.notice = ""
 	d.edit.find.Update(d.editor.String())
 	if d.edit.find.Seek(&d.editor) {
-		d.ui.code.Reveal(d.editor.ByteOffset(d.editor.Caret()))
+		offset := d.editor.ByteOffset(d.editor.Caret())
+		d.unfoldContainingOffset(offset)
+		d.ui.code.Reveal(offset)
 	}
 }
 
@@ -483,7 +506,17 @@ func (d *fileDocument) clickCode(id gfx.ID) bool {
 		d.replaceAll()
 	case hitDocumentWrap:
 		d.edit.noWrap = !d.edit.noWrap
+	case hitDocumentFormat:
+		d.formatDocument()
 	default:
+		if line, ok := id.In(hitDocumentFoldList); ok {
+			d.toggleFold(line)
+			return true
+		}
+		if line, ok := id.In(hitDocumentFoldBadgeList); ok {
+			d.toggleFold(line)
+			return true
+		}
 		return false
 	}
 	return true
@@ -615,6 +648,9 @@ func (d *fileDocument) codeShortcut(event gfx.KeyEvent) (gfx.EventResult, bool) 
 	}
 	// Command or Control+/, [ and ] edit the text; they are chords, so they
 	// arrive here before they would arrive as keys.
+	if result, ok := d.foldOrFormatShortcut(event); ok {
+		return result, true
+	}
 	if event.Target == hitDocumentInput && d.canEditCode() {
 		if command, ok := components.CodeEditorCommandForKey(event); ok && command.Apply(&d.editor) {
 			d.ui.code.Reveal(d.editor.ByteOffset(d.editor.Caret()))

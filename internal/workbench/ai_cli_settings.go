@@ -40,6 +40,7 @@ func (cfg *aiSettingsUI) bindAIFormFields() {
 	cfg.formCLIPath.Bind(&cfg.cliPath)
 	cfg.formBaseURL.Bind(&cfg.baseURL)
 	cfg.formModelsURL.Bind(&cfg.modelsURL)
+	cfg.formProxyURL.Bind(&cfg.proxyURL)
 	cfg.formAPIKey.Bind(&cfg.apiKey)
 }
 
@@ -67,8 +68,8 @@ func (state *State) aiProviderFormGeometry() (title, description, submit string,
 	if cfg.editID != "" {
 		title, submit, presetHeight = m.FormEditTitle, m.FormSave, 0
 	}
-	keyHeight := float32(60) // a saved key adds a line saying so under the field
-	if cfg.hadKey {
+	keyHeight := float32(60) // a saved key the form could not read adds a line saying it is kept
+	if cfg.hadKey && !cfg.keySaved {
 		keyHeight = 78
 	}
 	authHeight := float32(0) // only Anthropic has a choice of credential header
@@ -79,7 +80,9 @@ func (state *State) aiProviderFormGeometry() (title, description, submit string,
 	if cfg.kind == store.KindOpenAI {
 		formatHeight = 84
 	}
-	height = 2 + presetHeight + 4*60 + authHeight + formatHeight + keyHeight + 4
+	// name, kind, base URL, models URL and proxy take five rows; the proxy's
+	// hint makes it 18 points taller than the others.
+	height = 2 + presetHeight + 5*60 + 18 + authHeight + formatHeight + keyHeight + 4
 	return title, description, submit, height
 }
 
@@ -151,6 +154,11 @@ func (state *State) declareAIProviderForm(c ui.C, height float32) {
 			}
 			state.aiFormField(c, hitAISetFormURL, &cfg.formBaseURL, m.FormBaseURL, placeholder, "", 60, aiFormFocusURL)
 			state.aiFormField(c, hitAISetFormModelsURL, &cfg.formModelsURL, m.FormModelsURL, m.FormModelsURLPH, "", 60, aiFormFocusModelsURL)
+			proxyHint := m.FormProxyHelp
+			if cfg.proxyHadPassword {
+				proxyHint = m.FormProxySaved
+			}
+			state.aiFormField(c, hitAISetFormProxy, &cfg.formProxyURL, m.FormProxy, m.FormProxyPH, proxyHint, 78, aiFormFocusProxy)
 			if kind == store.KindOpenAI {
 				cfg.formFormat = cfg.apiFormat
 				if cfg.formFormat != store.APIFormatResponses {
@@ -164,16 +172,18 @@ func (state *State) declareAIProviderForm(c ui.C, height float32) {
 			}
 			hint := ""
 			keyHeight := float32(60)
-			if cfg.hadKey {
+			if cfg.hadKey && !cfg.keySaved {
 				hint, keyHeight = m.FormKeySaved, 78
 			}
 			state.aiFormKeyField(c, hitAISetFormKey, &cfg.formAPIKey, m.FormKey, m.FormKeyPH, hint, keyHeight, aiFormFocusKey)
 		}
 		if cfg.formErr != "" {
-			problem := ui.Text(c, cfg.formErr).FontSize(metrics.FontSizeS).Color(state.pal.danger).LineHeight(18)
-			if !cli {
-				problem.Weight(gfx.WeightMedium)
-			}
+			ui.TextSelectionArea(c, &cfg.formErrSelection).Children(func() {
+				problem := ui.Text(c, cfg.formErr).FontSize(metrics.FontSizeS).Color(state.pal.danger).LineHeight(18)
+				if !cli {
+					problem.Weight(gfx.WeightMedium)
+				}
+			})
 		}
 	})
 }
@@ -205,7 +215,7 @@ func (state *State) aiFormField(c ui.C, id gfx.ID, field *ui.Field, title, place
 	gap := m.GapItem / 2
 	ui.Column(c).Height(height).Children(func() {
 		ui.Text(c, title).FontSize(m.FontSizeM).Weight(gfx.WeightMedium).Color(theme.Foreground).LineHeight(m.FontSizeM + 4).Ellipsis()
-		box := ui.TextFieldID(c, id, field, title, placeholder).Height(m.ControlHeight).MarginSides(gap, 0, 0, 0)
+		box := ui.TextField(c, field, title, placeholder, ui.WithID(id)).Height(m.ControlHeight).MarginSides(gap, 0, 0, 0)
 		ui.FocusBind(box, &state.ai.cfg.formFocus, focus)
 		if hint != "" {
 			ui.Text(c, hint).FontSize(m.FontSizeM).Color(theme.MutedForeground).LineHeight(m.FontSizeM+7).MarginSides(gap, 0, 0, 0)
@@ -223,7 +233,7 @@ func (state *State) aiFormKeyField(c ui.C, id gfx.ID, field *ui.Field, title, pl
 	field.Secure = !cfg.formKeyShown
 	ui.Column(c).Height(height).Children(func() {
 		ui.Text(c, title).FontSize(m.FontSizeM).Weight(gfx.WeightMedium).Color(theme.Foreground).LineHeight(m.FontSizeM + 4).Ellipsis()
-		box := ui.TextFieldID(c, id, field, title, placeholder).Height(m.ControlHeight).MarginSides(gap, 0, 0, 0)
+		box := ui.TextField(c, field, title, placeholder, ui.WithID(id)).Height(m.ControlHeight).MarginSides(gap, 0, 0, 0)
 		ui.FocusBind(box, &state.ai.cfg.formFocus, focus)
 		icon, label := lucideIcons[iconEye], state.messages.ShowSecret
 		if cfg.formKeyShown {

@@ -124,7 +124,7 @@ func TestOpeningStreamHostAfterTransportEditStartsANewSession(t *testing.T) {
 		change func(*State, *Host)
 	}{
 		{name: "serial line", host: Host{Label: "Console", Address: "/dev/ttyUSB0", Protocol: protocolSerial, Line: serial.Default},
-			change: func(_ *State, host *Host) { host.Line.Baud = 9600 }},
+			change: func(_ *State, host *Host) { host.Address = "/dev/ttyUSB1"; host.Line.Baud = 9600 }},
 		{name: "telnet proxy", host: Host{Label: "Switch", Address: "10.0.0.2", Protocol: protocolTelnet},
 			change: func(state *State, _ *Host) {
 				state.proxy = outboundProxy{kind: sshconn.ProxySOCKS5, address: "localhost:1080"}
@@ -305,6 +305,45 @@ func TestHostDialogAddsASerialHostWithItsLineAndFlow(t *testing.T) {
 	}
 }
 
+// The serial line offers the rates devices commonly use as a select beside the
+// field. A choice writes the rate and keeps the frame; a rate the line already
+// holds that is no preset is still what the select shows, so it is not lost.
+func TestSerialLineOffersCommonBaudRates(t *testing.T) {
+	state := newTestState(t, testOptions(t))
+	state.Click(hitAddHost)
+	clickHostChoice(t, state, state.messages.Tools.ProtocolSerial)
+	state.editor.port = text.Editor{}
+	typeInto(state, hitDialogPort, "9600 7E2")
+	clickPageLabel(t, state, gfx.RoleCombobox, state.messages.Tools.FieldBaudRates)
+	canvas, _ := paintedTexts(state)
+	offered := false
+	for _, hit := range canvas.Hits() {
+		if hit.Role == gfx.RoleOption && hit.Label == "115200" {
+			offered = true
+		}
+	}
+	if !offered {
+		t.Fatal("the open rate list does not offer 115200")
+	}
+	clickPageLabel(t, state, gfx.RoleOption, "115200")
+	if got := state.editor.value(fieldPort); got != "115200 7E2" {
+		t.Fatalf("the chosen rate left the line at %q, want the frame kept", got)
+	}
+
+	state.editor.port = text.Editor{}
+	typeInto(state, hitDialogPort, "250000 8N1")
+	canvas, _ = paintedTexts(state)
+	shown := ""
+	for _, hit := range canvas.Hits() {
+		if hit.Role == gfx.RoleCombobox && hit.Label == state.messages.Tools.FieldBaudRates {
+			shown = hit.Value
+		}
+	}
+	if shown != "250000" {
+		t.Fatalf("the select shows %q for a rate that is no preset, want 250000", shown)
+	}
+}
+
 func TestSwitchingProtocolKeepsWhatTheUserTypedAndChangesWhatTheyDidNot(t *testing.T) {
 	state := newTestState(t, testOptions(t))
 	state.Click(hitAddHost)
@@ -442,10 +481,13 @@ func TestForwardAndJumpPickersSkipHostsThatAreNotSSH(t *testing.T) {
 		t.Fatalf("forward host = %d, want %d", state.forwardEditor.hostID, ssh.ID)
 	}
 	state.closeModal()
+	// A jump route is its own record, not a pair of saved hosts (decision 0031),
+	// so it opens with one SSH host and asks for the bastion in the dialog.
 	state.openProxyDialog()
-	if state.modal == modalNewProxy {
-		t.Fatal("a jump route was offered with one SSH host")
+	if state.modal != modalNewProxy {
+		t.Fatal("a jump route was not offered with one SSH host")
 	}
+	state.closeModal()
 }
 
 func TestImportedTelnetAndSerialSessionsKeepDistinctNamesAndSkipRepeats(t *testing.T) {

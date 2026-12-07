@@ -1,10 +1,12 @@
 package workbench
 
 import (
+	"math"
 	"testing"
 	"time"
 
 	"github.com/vivaui/viva/app"
+	"github.com/vivaui/viva/components"
 	"github.com/vivaui/viva/gfx"
 	"motty/internal/i18n"
 )
@@ -23,19 +25,22 @@ func settingsChoiceFirstIn(canvas *gfx.Canvas, label string) (gfx.Hit, bool) {
 	return settingsChoiceInHits(canvas.Hits(), label, false)
 }
 
-// settingsChoiceInHits finds a page Choice's segment by its label in a hit list,
-// the last one when last is set.
+// settingsChoiceInHits finds a page Choice's segment, or a tab of a Tabs strip,
+// by its label in a hit list, the last one when last is set.
 func settingsChoiceInHits(hits []gfx.Hit, label string, last bool) (gfx.Hit, bool) {
+	offers := func(hit gfx.Hit) bool {
+		return hit.Label == label && (hit.Role == gfx.RoleRadio || hit.Role == gfx.RoleTab)
+	}
 	if last {
 		for i := len(hits) - 1; i >= 0; i-- {
-			if hit := hits[i]; hit.Label == label && hit.Role == gfx.RoleRadio {
+			if hit := hits[i]; offers(hit) {
 				return hit, true
 			}
 		}
 		return gfx.Hit{}, false
 	}
 	for _, hit := range hits {
-		if hit.Label == label && hit.Role == gfx.RoleRadio {
+		if offers(hit) {
 			return hit, true
 		}
 	}
@@ -49,6 +54,16 @@ func settingsChoiceHit(t testing.TB, state *State, label string) gfx.Hit {
 	state.Paint(&canvas, gfx.Size{Width: 1400, Height: 3400})
 	if hit, ok := settingsChoiceIn(&canvas, label); ok {
 		return hit
+	}
+	// The choice may live on another category's page: look through them all,
+	// stopping on the one that offers it.
+	for category := settingsGeneral; category < settingsCategoryCount; category++ {
+		state.selectSettingsCategory(category)
+		canvas = gfx.Canvas{}
+		state.Paint(&canvas, gfx.Size{Width: 1400, Height: 3400})
+		if hit, ok := settingsChoiceIn(&canvas, label); ok {
+			return hit
+		}
 	}
 	var offered []string
 	for _, hit := range canvas.Hits() {
@@ -160,6 +175,103 @@ func TestSettingsContentFillsTheWorkspaceSlot(t *testing.T) {
 	}
 }
 
+// TestSettingsWithAssistantAndHiddenRailKeepsOuterLeftMargin guards issue #2442:
+// when the navigation rail is hidden (local-terminal-only or hidden app
+// navigation) and the AI assistant is open beside a section card, the left side
+// keeps only sectionCardMargin rather than mirroring chrome.shellCardRight.
+func TestSettingsWithAssistantAndHiddenRailKeepsOuterLeftMargin(t *testing.T) {
+	size := gfx.Size{Width: 1280, Height: 800}
+	modes := []struct {
+		name  string
+		setup func(*State)
+	}{
+		{
+			name: "terminal-only",
+			setup: func(state *State) {
+				state.setTerminalOnly(true)
+			},
+		},
+		{
+			name: "hidden-app-navigation",
+			setup: func(state *State) {
+				state.appNavigation.hide = true
+				state.appNavigation.revealed = false
+			},
+		},
+	}
+	edges := []struct {
+		name string
+		edge components.DockEdge
+	}{
+		{name: "right", edge: components.DockRight},
+		{name: "left", edge: components.DockLeft},
+		{name: "bottom", edge: components.DockBottom},
+	}
+	for _, mode := range modes {
+		for _, dock := range edges {
+			t.Run(mode.name+"/"+dock.name, func(t *testing.T) {
+				state := newTestState(t, testOptions(t))
+				mode.setup(state)
+				state.Click(hitSettings)
+				state.setPanelEdge(sidePanelAssistant, dock.edge)
+				state.setAIPanelOpen(true)
+
+				var canvas gfx.Canvas
+				state.Paint(&canvas, size)
+				if state.navigationRailShown() {
+					t.Fatal("expected the navigation rail to be hidden")
+				}
+				slot := state.chrome.workspaceSlot.Rect()
+				panel := state.ai.panel.rect
+				if panel.Width <= 0 || panel.Height <= 0 {
+					t.Fatalf("expected docked assistant card, got %+v", panel)
+				}
+				leftReserve := state.toolbarDockSideReserveFor(true, false)
+				wantBounds := slot.Inset(gfx.All(workspaceBorder))
+				if got := state.settingsWorkspaceBounds(gfx.Rect{Width: size.Width, Height: size.Height}); got != wantBounds {
+					t.Fatalf("settings bounds %+v != workspace slot inset %+v", got, wantBounds)
+				}
+				switch dock.edge {
+				case components.DockRight:
+					if wantX := leftReserve + sectionCardMargin; slot.X != wantX {
+						t.Fatalf("right-docked assistant pushed settings card left to X=%.1f, want %.1f (slot=%+v panel=%+v)", slot.X, wantX, slot, panel)
+					}
+					if gap := panel.X - (slot.X + slot.Width); gap != sectionCardMargin {
+						t.Fatalf("gap between settings card and right assistant = %.1f, want %.1f", gap, sectionCardMargin)
+					}
+				case components.DockLeft:
+					if wantPanelX := leftReserve + sectionCardMargin; panel.X != wantPanelX {
+						t.Fatalf("left-docked assistant X=%.1f, want %.1f", panel.X, wantPanelX)
+					}
+					if wantSlotX := panel.X + panel.Width + sectionCardMargin; slot.X != wantSlotX {
+						t.Fatalf("settings card beside left assistant X=%.1f, want %.1f", slot.X, wantSlotX)
+					}
+				case components.DockBottom:
+					if wantX := leftReserve + sectionCardMargin; slot.X != wantX || panel.X != wantX || slot.Width != panel.Width {
+						t.Fatalf("bottom-docked layout misaligned: slot=%+v panel=%+v wantX=%.1f", slot, panel, wantX)
+					}
+				}
+			})
+		}
+	}
+
+	// Hosts workspace size follows the same hidden-rail left margin as the slot.
+	t.Run("hosts-workspace-size-hidden-rail", func(t *testing.T) {
+		state := newTestState(t, testOptions(t))
+		state.appNavigation.hide = true
+		state.appNavigation.revealed = false
+		state.setAIPanelOpen(true)
+
+		var canvas gfx.Canvas
+		state.Paint(&canvas, size)
+		want := state.chrome.workspaceSlot.Rect().Inset(gfx.All(workspaceBorder))
+		gotW, gotH := state.hostsWorkspaceSize()
+		if gotW != want.Width || gotH != want.Height {
+			t.Fatalf("hostsWorkspaceSize() = (%.1f, %.1f), want (%.1f, %.1f)", gotW, gotH, want.Width, want.Height)
+		}
+	})
+}
+
 // TestSettingsChoiceAndSearchTakeInputThroughTheWorkbenchPage delivers a choice
 // row's click in the event pass and types into the search: both are controls the
 // workbench page declares now, not a settings page of their own.
@@ -204,76 +316,6 @@ func TestSettingsChoiceAndSearchTakeInputThroughTheWorkbenchPage(t *testing.T) {
 		t.Fatalf("language = %v after the choice's click", state.language)
 	}
 }
-
-func TestSettingsEntriesOpenARealWorkspace(t *testing.T) {
-	for _, entry := range []gfx.ID{hitSettings, hitWindowSettings} {
-		state := newTestState(t, testOptions(t))
-		state.Click(entry)
-		if state.activeSection != sectionSettings {
-			t.Fatalf("entry %d opened section %d", entry, state.activeSection)
-		}
-		// Each category paints its own groups; together they hold every choice.
-		for _, category := range []struct {
-			category settingsCategory
-			texts    []string
-			hits     []gfx.ID
-			choices  []string
-		}{
-			{settingsGeneral, []string{state.messages.SettingsLanguage, state.messages.SettingsAppearance, state.messages.SettingsTextSize, state.messages.SettingsInterfaceFont}, []gfx.ID{hitInterfaceFontChoose, hitSettingsTextSizeDown, hitSettingsTextSizeReset, hitSettingsTextSizeUp}, nil},
-			{settingsTerminal, []string{
-				state.messages.SettingsTerminalOption, state.messages.SettingsTerminalFontSize, state.messages.SettingsTerminalFontFamily,
-				state.messages.SettingsTerminalScrollback, state.messages.SettingsTerminalClipboard,
-			}, []gfx.ID{hitSettingsFontSizeDown, hitSettingsFontSizeReset, hitSettingsFontSizeUp, hitSettingsFontPick},
-				[]string{
-					state.messages.SettingsTerminalOptionText, state.messages.SettingsTerminalOptionMeta,
-					state.messages.Tools.PaddingCompact, state.messages.Tools.PaddingRoomy,
-					state.messages.Tools.LineHeightCompact, state.messages.Tools.LineHeightRoomy,
-					state.messages.Tools.CursorThin, state.messages.Tools.CursorThick,
-					state.settingsScrollbackLabel(1000), state.settingsScrollbackLabel(10000),
-					state.messages.SettingsTerminalClipboardBlock, state.messages.SettingsTerminalClipboardAllow,
-				}},
-			{settingsConnection, []string{
-				state.messages.SettingsConnectionTimeout, state.messages.SettingsConnectionKeepAlive, state.messages.SettingsConnectionReconnect, state.messages.SettingsNetworkProxy,
-			}, []gfx.ID{hitSettingsShareToggle, hitSettingsStartupHosts},
-				[]string{
-					state.settingsTimeoutLabel(5 * time.Second), state.settingsTimeoutLabel(30 * time.Second),
-					state.settingsKeepAliveLabel(60 * time.Second),
-					state.messages.SettingsConnectionReconnectThree, state.messages.SettingsConnectionReconnectForever,
-					state.messages.SettingsRestoreActive, state.messages.SettingsRestoreAll,
-					state.messages.SettingsNetworkProxySystem, state.messages.SettingsNetworkProxyDirect,
-				}},
-		} {
-			state.selectSettingsCategory(category.category)
-			// Tall enough for the whole category; a short window scrolls instead.
-			var canvas gfx.Canvas
-			state.Paint(&canvas, gfx.Size{Width: 1400, Height: 1800})
-			var texts []string
-			for _, text := range canvas.Texts() {
-				texts = append(texts, text.Value)
-			}
-			title := state.settingsCategoryName(category.category)
-			for _, text := range append([]string{state.messages.SettingsTitle, title}, category.texts...) {
-				if !contains(texts, text) {
-					t.Errorf("entry %d category %d did not paint %q", entry, category.category, text)
-				}
-			}
-			for _, id := range category.hits {
-				if _, ok := hitByID(&canvas, id); !ok {
-					t.Errorf("entry %d category %d did not paint settings hit %d", entry, category.category, id)
-				}
-				if !tree.Within(id.Scope(), settingsHits) && id != hitSettingsFontPick && id != hitInterfaceFontChoose {
-					t.Errorf("settings hit %d is outside the settings place", id)
-				}
-			}
-			for _, label := range category.choices {
-				if _, ok := settingsChoiceIn(&canvas, label); !ok {
-					t.Errorf("entry %d category %d did not paint the choice %q", entry, category.category, label)
-				}
-			}
-		}
-	}
-}
-
 func TestSettingsCategoriesAreChosenFromTheListAndStartAtTheTop(t *testing.T) {
 	state := newTestState(t, testOptions(t))
 	state.Click(hitSettings)
@@ -337,7 +379,9 @@ func TestSettingsChoicesApplyDirectlyToTheWorkbenchAndTerminal(t *testing.T) {
 		state.Click(hitSettingsFontSizeUp)
 	}
 	state.useTerminalFont(fontEntry{face: gfx.MonoClassic})
-	clickSettingsChoice(t, state, state.settingsScrollbackLabel(1000))
+	for range 4 {
+		state.Click(hitSettingsScrollbackMinus)
+	}
 	clickSettingsChoice(t, state, state.settingsClipboardLabel(terminalClipboardAllow))
 
 	if state.language != i18n.Chinese || state.messages.SettingsTitle != "设置" {
@@ -407,7 +451,7 @@ func TestSettingsChoicesAndWorkspaceSurviveRestart(t *testing.T) {
 	first.Click(hitSettingsFontSizeUp)
 	first.useTerminalFont(fontEntry{face: gfx.MonoClassic})
 	first.save()
-	clickSettingsChoice(t, first, first.settingsScrollbackLabel(10000))
+	typeScrollback(t, first, "10000")
 	clickSettingsChoice(t, first, first.settingsClipboardLabel(terminalClipboardBlock))
 
 	saved, report, err := loadState(first.options.StatePath)
@@ -456,9 +500,15 @@ func TestSettingsApplyScrollbackToExistingTerminalsAndReliabilityToNewConnection
 	state.sessions = append(state.sessions, Session{ID: 1, term: terminal})
 	state.Click(hitSettings)
 	state.selectSettingsCategory(settingsTerminal)
-	clickSettingsChoice(t, state, state.settingsScrollbackLabel(1000))
+	for range 4 {
+		state.Click(hitSettingsScrollbackMinus)
+	}
 	if terminal.screen.ScrollbackLimit() != 1000 {
 		t.Fatalf("existing terminal scrollback max = %d", terminal.screen.ScrollbackLimit())
+	}
+	typeScrollback(t, state, "100000")
+	if terminal.screen.ScrollbackLimit() != 100000 || state.terminalScrollback != 100000 {
+		t.Fatalf("existing terminal scrollback max = %d, setting = %d", terminal.screen.ScrollbackLimit(), state.terminalScrollback)
 	}
 	state.selectSettingsCategory(settingsConnection)
 	clickSettingsChoiceInRow(t, state, state.messages.SettingsConnectionTimeout, state.settingsTimeoutLabel(30*time.Second))
@@ -466,7 +516,7 @@ func TestSettingsApplyScrollbackToExistingTerminalsAndReliabilityToNewConnection
 	state.activeSection = sectionHosts
 	openHost(state)
 	config := world.configs[len(world.configs)-1]
-	if config.DialTimeout != 30*time.Second || config.KeepAlive.Interval != 60*time.Second || config.KeepAlive.Timeout != 10*time.Second {
+	if config.DialTimeout != 30*time.Second || config.KeepAlive.Interval != 60*time.Second || config.KeepAlive.CountMax == nil || *config.KeepAlive.CountMax != 3 {
 		t.Fatalf("connection reliability config = %+v", config)
 	}
 }
@@ -509,16 +559,12 @@ func TestSettingsChoicesHaveRovingKeyboardFocus(t *testing.T) {
 		func() bool { return state.terminalOption == terminalOptionMeta })
 	rove(settingsTerminal, m.Tools.PaddingRow, m.Tools.PaddingNormal, m.Tools.PaddingRoomy,
 		func() bool { return state.terminalPad == padRoomy })
-	rove(settingsTerminal, m.Tools.LineHeightRow, m.Tools.LineHeightNormal, m.Tools.LineHeightRoomy,
-		func() bool { return state.terminalLineHeight == lineHeightRoomy })
 	rove(settingsTerminal, m.Tools.CursorThicknessRow, m.Tools.CursorNormal, m.Tools.CursorThick,
 		func() bool { return state.terminalCursorThickness == cursorThick })
 	rove(settingsTerminal, m.Tools.GutterRow, m.Tools.GutterOff, m.Tools.GutterNumbers,
 		func() bool { return state.terminalGutter == gutterNumbers })
 	rove(settingsTerminal, m.Tools.IntenseRow, m.Tools.IntenseBoth, m.Tools.IntenseBright,
 		func() bool { return state.terminalIntense == intenseBright && state.termPal.intense == intenseBright })
-	rove(settingsTerminal, m.SettingsTerminalScrollback, state.settingsScrollbackLabel(5000), state.settingsScrollbackLabel(10000),
-		func() bool { return state.terminalScrollback == 10000 })
 	rove(settingsTerminal, m.SettingsTerminalClipboard, state.settingsClipboardLabel(terminalClipboardBlock), state.settingsClipboardLabel(terminalClipboardAsk),
 		func() bool { return state.terminalClipboard == terminalClipboardAsk })
 	// Completion starts on its last choice, so move it off before roving on.
@@ -527,8 +573,8 @@ func TestSettingsChoicesHaveRovingKeyboardFocus(t *testing.T) {
 		func() bool { return state.completionMode() == completionList })
 	rove(settingsTerminal, m.Tools.TabTitleRow, state.settingsTabTitleLabel(tabTitleTerminal), state.settingsTabTitleLabel(tabTitleDirectory),
 		func() bool { return state.tabTitleMode == tabTitleDirectory })
-	rove(settingsTerminal, m.SettingsLocalStart, state.settingsLocalStartLabel(localStartRemember), state.settingsLocalStartLabel(localStartHome),
-		func() bool { return state.localStart == localStartHome })
+	rove(settingsTerminal, m.SettingsLocalStart, state.settingsLocalStartLabel(localStartHome), state.settingsLocalStartLabel(localStartRemember),
+		func() bool { return state.localStart == localStartRemember })
 	rove(settingsConnection, m.SettingsNetworkProxy, state.settingsNetworkProxyLabel(networkProxyDirect), state.settingsNetworkProxyLabel(networkProxySystem),
 		func() bool { return state.networkProxy == networkProxySystem })
 	rove(settingsConnection, m.SettingsConnectionTimeout, state.settingsTimeoutLabel(10*time.Second), state.settingsTimeoutLabel(30*time.Second),
@@ -666,5 +712,36 @@ func TestSettingsScrollDoesNotOverlapWorkspaceBorder(t *testing.T) {
 	}
 	if !foundSettingsRect {
 		t.Fatal("did not find any settings surface rectangles")
+	}
+}
+
+// The system's "one screen at a time" wheel setting moves the page by a page of
+// the room it shows, not of the window: the page under the window bar is
+// shorter than the window, and a notch that moved the window's screen would
+// skip content.
+func TestSettingsWheelPageMovesOneScreenOfThePage(t *testing.T) {
+	state := newTestState(t, testOptions(t))
+	state.Click(hitSettings)
+	state.selectSettingsCategory(settingsAssistant)
+	size := gfx.Size{Width: 1000, Height: 380}
+	var canvas gfx.Canvas
+	state.Paint(&canvas, size)
+	page := state.settings.pageView
+	if page <= 0 || page >= float32(size.Height) {
+		t.Fatalf("the page shows %v of a %v window, so a page notch cannot tell them apart", page, size.Height)
+	}
+	if state.settingsContent <= page*2 {
+		t.Fatalf("page content %v is too short to scroll a page of %v", state.settingsContent, page)
+	}
+	state.Scroll(gfx.ScrollEvent{DeltaY: float32(size.Height), Pages: 1, Viewport: size})
+	if want := gfx.ScrollPage(page); math.Abs(float64(state.settingsScroll-want)) > 1 {
+		t.Fatalf("one page notch moved the page to %v, want a page %v of its own screen %v", state.settingsScroll, want, page)
+	}
+	if state.settingsScroll >= float32(size.Height) {
+		t.Fatalf("the notch moved the window's screen %v", state.settingsScroll)
+	}
+	state.Scroll(gfx.ScrollEvent{DeltaY: -float32(size.Height), Pages: -1, Viewport: size})
+	if state.settingsScroll != 0 {
+		t.Fatalf("a page notch up left the page at %v, want the top", state.settingsScroll)
 	}
 }

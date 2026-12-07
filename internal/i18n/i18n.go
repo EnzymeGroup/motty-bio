@@ -66,7 +66,10 @@ func ChineseVariant(tag string) Language {
 // Messages is the complete set of user-visible workbench strings. Adding a
 // language means adding one field initialization, not touching call sites.
 type Messages struct {
+	Themes         ThemeMessages
+	AppLock        AppLockMessages
 	RemoteLogs     RemoteLogMessages
+	Mux            MuxMessages
 	HostsPanel     HostsPanelMessages
 	ActionFeedback ActionFeedbackMessages
 	Monitor        MonitorMessages
@@ -111,6 +114,7 @@ type Messages struct {
 	SSHSync SSHSyncMessages
 	// Desktop holds the remote-desktop tabs' texts; see desktop.go.
 	Desktop DesktopMessages
+	WSL     WSLMessages
 	// About holds the About page's texts; see about.go.
 	About AboutMessages
 
@@ -264,6 +268,9 @@ type Messages struct {
 	TrayHintTitle string
 	TrayHintBody  string
 
+	// Optional app navigation and its window-bar button.
+	HideAppNavigation, HideAppNavigationDescription, ShowAppNavigation string
+
 	// Settings workspace.
 	SettingsTitle                          string
 	SettingsDescription                    string
@@ -275,6 +282,18 @@ type Messages struct {
 	SettingsAppearanceSystem               string
 	SettingsAppearanceDark                 string
 	SettingsAppearanceLight                string
+	SettingsAppearanceFollowTerminal       string
+	SettingsTerminalScrollbarSize          string
+	SettingsTerminalScrollbarThin          string
+	SettingsTerminalScrollbarMedium        string
+	SettingsTerminalScrollbarWide          string
+	SettingsTransparency                   string
+	SettingsTransparencyDescription        string
+	SettingsD3D11Memory                    string
+	SettingsD3D11MemoryDescription         string
+	SettingsCorners                        string
+	SettingsCornersRounded                 string
+	SettingsCornersSquare                  string
 	SettingsIconColor                      string
 	SettingsIconColorDescription           string
 	SettingsIconMint                       string
@@ -284,21 +303,21 @@ type Messages struct {
 	SettingsIconOrange                     string
 	SettingsIconGraphite                   string
 	SettingsTextSize                       string
-	SettingsTextSizeDescription            string
 	SettingsInterfaceFont                  string
 	SettingsInterfaceFontDefault           string
 	SettingsInterfaceFontUnsupportedFmt    string
 	SettingsOutputAlerts                   string
+	SettingsFileRenameOnClick              string
+	SettingsFileRenameOnClickDescription   string
 	SettingsOutputAlertsDescription        string
 	SettingsTabOrientation                 string
-	SettingsTabOrientationDescription      string
+	SettingsHorizontalTabWidth             string
+	SettingsHorizontalTabWidthDescription  string
 	SettingsTabDoubleClick                 string
-	SettingsTabDoubleClickDescription      string
 	SettingsTabDoubleClickNone             string
 	SettingsTabsHorizontal                 string
 	SettingsTabsVertical                   string
 	SettingsTabNumbers                     string
-	SettingsTabNumbersDescription          string
 	SettingsTabNumberKeys                  string
 	SettingsTabNumberKeysDescription       string
 	SettingsTabsAutoHide                   string
@@ -306,6 +325,17 @@ type Messages struct {
 	SettingsTabsGrouping                   string
 	SettingsTabsGroupingDescription        string
 	SettingsSidebar                        string
+	SettingsInterface                      string
+	SettingsInterfaceConfirmTitle          string
+	SettingsInterfaceConfirmBody           string
+	SettingsInterfaceConfirm               string
+	SettingsRestoreDefaults                string
+	SettingsRestoreDefaultsTitle           string
+	SettingsRestoreDefaultsBody            string
+	SettingsInterfaceFull                  string
+	SettingsInterfaceTerminalOnly          string
+	SettingsInterfaceTerminalOnlyOn        string
+	SettingsInterfaceTerminalOnlyOff       string
 	SettingsSidebarHint                    string
 	SettingsSidebarShownFmt                string
 	SettingsSidebarShowAll                 string
@@ -313,7 +343,10 @@ type Messages struct {
 	VerticalTabsPin                        string
 	VerticalTabsAutoHide                   string
 	VerticalTabsScrollbar                  string
+	VerticalTabsResize                     string
 	TabStripScrollbar                      string
+	TabStripScrollLeft                     string
+	TabStripScrollRight                    string
 	SettingsNetworkProxy                   string
 	SettingsNetworkProxyDescription        string
 	SettingsNetworkProxySystem             string
@@ -324,6 +357,13 @@ type Messages struct {
 	SettingsToolbarPositionDescription     string
 	SettingsToolbarPositionLeft            string
 	SettingsToolbarPositionRight           string
+	SettingsToastPosition                  string
+	SettingsToastTopCenter                 string
+	SettingsToastTopLeft                   string
+	SettingsToastTopRight                  string
+	SettingsToastBottomCenter              string
+	SettingsToastBottomLeft                string
+	SettingsToastBottomRight               string
 	SettingsToolbarSize                    string
 	SettingsToolbarSizeSmall               string
 	SettingsToolbarSizeMedium              string
@@ -338,6 +378,8 @@ type Messages struct {
 	SettingsLocalStartupCommands           string
 	SettingsLocalStartupDescription        string
 	SettingsLocalStartupCommand            string
+	SettingsLocalStartupArgs               string
+	SettingsLocalStartupArgsInvalid        string
 	SettingsLocalStartupEdit               string
 	SettingsLocalStartupSave               string
 	SettingsLocalStartupInvalid            string
@@ -345,23 +387,37 @@ type Messages struct {
 	ShellEyeHide                           string
 	ShellEyeShow                           string
 	LocalShellChoose                       string
+	LocalShellElevated                     string
+	LocalTerminalElevated                  string
+	Administrator                          string
+	StatusElevatedFailedFmt                string
 	SettingsTerminalFontSize               string
-	SettingsTerminalFontSizeDescription    string
 	SettingsTerminalFontFamily             string
+	SettingsTerminalLigatures              string
+	SettingsTerminalLigaturesDescription   string
 	SettingsTerminalFontSystem             string
 	SettingsTerminalFontClassic            string
 	SettingsTerminalScrollback             string
 	SettingsTerminalScrollbackDescription  string
+	SettingsWorkspaceMaxPanes              string
+	SettingsWorkspaceMaxPanesDescription   string
 	SettingsConnectionTimeout              string
+	SettingsDefaultSSHPort                 string
+	SettingsDefaultSSHPortDescription      string
+	SettingsDefaultSSHUsername             string
+	SettingsDefaultSSHUsernameDescription  string
 	SettingsConnectionTimeoutDescription   string
 	SettingsConnectionKeepAlive            string
-	SettingsConnectionKeepAliveDescription string
 	SettingsConnectionKeepAliveOff         string
 	SettingsConnectionReconnect            string
 	SettingsConnectionReconnectDescription string
 	SettingsConnectionReconnectOff         string
 	SettingsConnectionReconnectThree       string
 	SettingsConnectionReconnectForever     string
+	SettingsCloseOnEnd                     string
+	SettingsCloseOnEndKeep                 string
+	SettingsCloseOnEndClean                string
+	SettingsCloseOnEndAlways               string
 	SettingsShare                          string
 	SettingsShareDescription               string
 	ConnShareRefusedFmt                    string
@@ -426,7 +482,9 @@ type Messages struct {
 	TipSFTPClose                           string
 	TipFiles                               string
 	TipFilesLocal                          string
+	TipFilesDevice                         string
 	SFTPInsertPath                         string
+	MenuCut                                string
 	MenuCopy                               string
 	MenuFile                               string
 	MenuEdit                               string
@@ -434,7 +492,17 @@ type Messages struct {
 	CopyHostAddress                        string
 	CopyAddressAndPort                     string
 	CopyConnectionName                     string
+	CopyConnectionInfoWithPassword         string
+	CopyInfoFieldName                      string
+	CopyInfoFieldProtocol                  string
+	CopyCredentialInfoConfirmTitle         string
+	CopyCredentialConfirmDescriptionFmt    string
+	CopyCredentialConfirmAction            string
+	CopyCredentialCopiedAutoClearFmt       string
+	CopyCredentialCleared                  string
+	CopyCredentialMissing                  string
 	MenuPaste                              string
+	MenuPasteSelection                     string
 	MenuSelectAll                          string
 	MenuClearScreen                        string
 	MenuClearScrollback                    string
@@ -454,6 +522,8 @@ type Messages struct {
 	SettingsTerminalClipboardAllow       string
 	SettingsShortcuts                    string
 	ShortcutsReset                       string
+	ShortcutsTerminalPriority            string
+	ShortcutsTerminalPriorityDescription string
 	ShortcutsClearAll                    string
 	ShortcutsDelete                      string
 	ShortcutsCaptureTitle                string
@@ -466,6 +536,7 @@ type Messages struct {
 	ShortcutFind                         string
 	ShortcutFilesPath                    string
 	ShortcutCopy                         string
+	ShortcutCut                          string
 	ShortcutPaste                        string
 	ShortcutNewTab                       string
 	ShortcutDuplicateTerminal            string
@@ -476,6 +547,7 @@ type Messages struct {
 	ShortcutPreviousTab                  string
 	ShortcutTabNumber                    string
 	ShortcutClearScreen                  string
+	ShortcutSelectAll                    string
 	RecordingStart                       string
 	RecordingStop                        string
 	RecordingExport                      string
@@ -483,6 +555,20 @@ type Messages struct {
 	RecordingStopped                     string
 	RecordingExportedFmt                 string
 	RecordingExportFailedFmt             string
+	MenuOutputLogFile                    string
+	MenuOutputLogStop                    string
+	OutputLogFileTitle                   string
+	OutputLogSecretNotice                string
+	OutputLogStartedFmt                  string
+	OutputLogStoppedFmt                  string
+	OutputLogFailedFmt                   string
+	RecordingOpen                        string
+	RecordingInvalid                     string
+	RecordingPlay                        string
+	RecordingPause                       string
+	RecordingPosition                    string
+	RecordingSpeed                       string
+	RecordingTruncated                   string
 
 	// Toolbar and host table.
 	NewHost          string
@@ -535,6 +621,7 @@ type Messages struct {
 	FieldAddressPlaceholder string
 	FieldUser               string
 	FieldUserPlaceholder    string
+	FieldUserDefaultFmt     string
 	FieldPassword           string
 	FieldPasswordHint       string
 	FieldPasswordKeepHint   string
@@ -556,95 +643,108 @@ type Messages struct {
 	FieldGroupPlaceholder   string
 	// Encoding is the remote charset of a connection's shell; see the searchable
 	// picker in the New/Edit Host dialog.
-	FieldEncoding               string
-	FieldEncodingPlaceholder    string
-	HostEncodingsEmpty          string
-	EncodingUTF8Default         string
-	FieldPort                   string
-	FieldTags                   string
-	FieldTagsPlaceholder        string
-	HostTagsEmpty               string
-	HostGroupsEmpty             string
-	HostGroupCreatePrefix       string
-	ErrHostGroupInvalid         string
-	HostTagsCreatePrefix        string
-	FieldIcon                   string
-	FieldIconPlaceholder        string
-	IconsEmpty                  string
-	FieldColor                  string
-	FieldColorCustom            string
-	ColorPickerChoose           string
-	ColorPickerSV               string
-	ColorPickerHue              string
-	ColorPickerClear            string
-	ColorPickerApply            string
-	ColorPickerInvalid          string
-	ColorNone                   string
-	ColorGreen                  string
-	ColorYellow                 string
-	ColorOrange                 string
-	ColorRed                    string
-	ColorBlue                   string
-	ColorPurple                 string
-	ColorPink                   string
-	ColorTeal                   string
-	ErrHostColorInvalid         string
-	IconAuto                    string
-	IconServer                  string
-	IconTerminal                string
-	IconSerial                  string
-	IconGlobe                   string
-	IconKey                     string
-	IconDesktop                 string
-	ErrLabelRequired            string
-	ErrAddressRequired          string
-	ErrDeviceRequired           string
-	ErrGroupRequired            string
-	ErrAddressTaken             string
-	HostGroupDeleteRepeatFmt    string
-	ErrPortInvalid              string
-	ErrHostTagsInvalid          string
-	Cancel                      string
-	AddHost                     string
-	SaveHost                    string
-	HostTest                    string
-	HostTestRunning             string
-	HostTestNoAddress           string
-	HostTestBrokenRoute         string
-	HostTestConnectedFmt        string
-	HostTestHostKey             string
-	HostTestNoPassword          string
-	HostTestNeedsInput          string
-	HostTestKeyLocked           string
-	HostTestFailedFmt           string
-	HostTestTimeout             string
-	DeleteHostTitle             string
-	DeleteHostDescriptionFmt    string
-	DeleteHostConfirm           string
-	HostDeleteBlockedProxyFmt   string
-	HostDeleteBlockedForwardFmt string
-	HostDeleteBlockedSessionFmt string
-	HostDeletedFmt              string
-	HostUpdated                 string
-	HostCopied                  string
-	HostPastedFmt               string
-	HostCopiedToFmt             string
-	HostCopyLabelFmt            string
-	HostSelectionFmt            string
-	MoveGroupNone               string
-	MoveGroupNew                string
-	MoveGroupTitle              string
-	MoveGroupField              string
-	MoveGroupSubmit             string
-	HostMovedFmt                string
-	HostFilterAll               string
-	HostFilterMore              string
-	HostGroupDefault            string
-	HostCatalogPickerTitle      string
-	HostCatalogImportFailedFmt  string
-	HostCatalogImportedFmt      string
-	HostCatalogExportedFmt      string
-	HostCatalogExportFailedFmt  string
+	FieldEncoding                        string
+	FieldEncodingPlaceholder             string
+	HostEncodingsEmpty                   string
+	EncodingUTF8Default                  string
+	FieldPort                            string
+	FieldTags                            string
+	FieldTagsPlaceholder                 string
+	FieldHostNotes                       string
+	FieldHostNotesPlaceholder            string
+	HostTagsEmpty                        string
+	HostGroupsEmpty                      string
+	HostGroupCreatePrefix                string
+	ErrHostGroupInvalid                  string
+	HostTagsCreatePrefix                 string
+	FieldIcon                            string
+	FieldIconPlaceholder                 string
+	IconsEmpty                           string
+	FieldColor                           string
+	FieldColorCustom                     string
+	ColorPickerChoose                    string
+	ColorPickerSV                        string
+	ColorPickerHue                       string
+	ColorPickerClear                     string
+	ColorPickerApply                     string
+	ColorPickerInvalid                   string
+	ColorNone                            string
+	ColorRandom                          string
+	ColorGreen                           string
+	ColorYellow                          string
+	ColorOrange                          string
+	ColorRed                             string
+	ColorBlue                            string
+	ColorPurple                          string
+	ColorPink                            string
+	ColorTeal                            string
+	ErrHostColorInvalid                  string
+	IconAuto                             string
+	IconServer                           string
+	IconTerminal                         string
+	IconSerial                           string
+	IconGlobe                            string
+	IconKey                              string
+	IconDesktop                          string
+	ErrAddressRequired                   string
+	ErrDeviceRequired                    string
+	ErrGroupRequired                     string
+	ErrAddressTaken                      string
+	HostGroupDeleteRepeatFmt             string
+	ErrPortInvalid                       string
+	ErrHostTagsInvalid                   string
+	ErrHostNotesInvalid                  string
+	Cancel                               string
+	AddHost                              string
+	SaveHost                             string
+	HostTest                             string
+	HostTestRunning                      string
+	HostTestNoAddress                    string
+	HostTestBrokenRoute                  string
+	HostTestConnectedFmt                 string
+	HostTestHostKey                      string
+	HostTestNoPassword                   string
+	HostTestNeedsInput                   string
+	HostTestKeyLocked                    string
+	HostTestFailedFmt                    string
+	HostTestTimeout                      string
+	DeleteHostTitle                      string
+	DeleteHostDescriptionFmt             string
+	DeleteHostConfirm                    string
+	HostDeleteBlockedProxyFmt            string
+	HostDeleteBlockedForwardFmt          string
+	HostDeleteBlockedSessionFmt          string
+	HostDeletedFmt                       string
+	HostUpdated                          string
+	HostCopied                           string
+	HostPastedFmt                        string
+	HostCopiedToFmt                      string
+	HostCopyLabelFmt                     string
+	HostSelectionFmt                     string
+	MoveGroupNone                        string
+	MoveGroupNew                         string
+	MoveGroupTitle                       string
+	MoveGroupField                       string
+	MoveGroupSubmit                      string
+	HostMovedFmt                         string
+	HostFilterAll                        string
+	HostFilterMore                       string
+	HostGroupDefault                     string
+	HostCatalogPickerTitle               string
+	HostCatalogImportFailedFmt           string
+	HostCatalogImportedFmt               string
+	HostCatalogExportedFmt               string
+	HostCatalogExportFailedFmt           string
+	HostCatalogExportTitle               string
+	HostCatalogExportDescription         string
+	HostCatalogExportPassword            string
+	HostCatalogExportPasswordPlaceholder string
+	HostCatalogExportEncrypted           string
+	HostCatalogExportPlain               string
+	HostCatalogErrPasswordEmpty          string
+	HostCatalogImportPasswordTitle       string
+	HostCatalogImportPasswordDescription string
+	HostCatalogImportUnlock              string
 
 	// Shown when the search box matches no saved host.
 	NoMatches    string
@@ -671,6 +771,8 @@ type Messages struct {
 	MenuCloseTabsToRight string
 	MenuCloseTabsBelow   string
 	MenuDuplicateTab     string
+
+	MenuDuplicateTerminal string
 	// MenuMoveTabToNewWindow is the tab menu's choice that gives the tab a
 	// window of its own; TabTearOffHint is what a drag says while the pointer is
 	// out of every window and letting go would do the same.
@@ -709,6 +811,8 @@ type Messages struct {
 	ReconnectConfirm              string
 	DisconnectTitleFmt            string
 	DisconnectDescription         string
+	RDPDisconnectDescription      string
+	RDPWindowSessionFmt           string
 	DisconnectConfirm             string
 	RenameTerminalTitle           string
 	RenameTerminalPlaceholder     string
@@ -745,6 +849,7 @@ type Messages struct {
 	PaneNext            string
 	PaneSplitHorizontal string
 	PaneSplitVertical   string
+	PaneSplitOtherHost  string
 	PaneMaximize        string
 	PaneRestore         string
 	PaneMaximizeToggle  string
@@ -777,6 +882,7 @@ type Messages struct {
 	ConnRejected            string
 	ConnFailedFmt           string
 	ConnAuthFailed          string
+	ConnAgentNoKey          string
 	ConnTooManyAuthAttempts string
 	ConnSkippedKeyFmt       string
 	ConnChangedTitle        string
@@ -804,6 +910,7 @@ type Messages struct {
 	HostKeyForget                  string
 	HostKeyForgetHint              string
 	PasswordTitle                  string
+	VerificationTitle              string // a keyboard-interactive round with no password question
 	PasswordDescription            string
 	PasswordLabel                  string
 	PasswordHint                   string
@@ -850,9 +957,9 @@ type Messages struct {
 	KnownHostsFilteredCountFmt      string
 	KnownHostsSelectedFmt           string
 	KnownHostsPageFmt               string
+	KnownHostsPerPage               string
 	KnownHostsPrevious              string
 	KnownHostsNext                  string
-	KnownHostsLoadedFmt             string
 	KnownHostsLoadFailedFmt         string
 	KnownHostsDeleteTitle           string
 	KnownHostsDeleteDescriptionFmt  string
@@ -870,6 +977,7 @@ type Messages struct {
 	KeyDescription              string
 	KeyImport                   string
 	KeyRemove                   string
+	KeyMore                     string
 	KeyColumnName               string
 	KeyColumnType               string
 	KeyColumnProtection         string
@@ -928,6 +1036,41 @@ type Messages struct {
 	KeyGenerate                 string
 	KeyCopyPublic               string
 	KeyExport                   string
+	KeyDeploy                   string
+	KeyDeployTitle              string
+	KeyDeployDescription        string
+	KeyDeployDescriptionFmt     string
+	KeyDeployDescriptionHint    string
+	KeyDeploySwitch             string
+	KeyDeploySwitchDescription  string
+	KeyDeploySubmit             string
+	KeyDeployClose              string
+	KeyDeployStop               string
+	KeyDeployWaiting            string
+	KeyDeployCanceled           string
+	KeyDeployInstalled          string
+	KeyDeploySwitched           string
+	KeyDeployHostUnsupported    string
+	KeyDeployRouteUnsupported   string
+	KeyDeployNotConfirmed       string
+	KeyDeployCertUnsupported    string
+	KeyDeployNotVerified        string
+	KeyDeployChanged            string
+	KeyDeployKeptCanceled       string
+	KeyDeploySaveFailed         string
+	KeyDeployVerifyHostKey      string
+	KeyDeployVerifyTimeout      string
+	KeyDeployVerifyFailed       string
+	KeyDeployRemoteUnsupported  string
+	KeyDeployNotRegular         string
+	KeyDeployUnwritable         string
+	KeyDeployHostKey            string
+	KeyDeployNoPassword         string
+	KeyDeployAuthFailed         string
+	KeyDeployTimeout            string
+	KeyDeployKeyUnavailable     string
+	KeyDeployNoHosts            string
+	KeyDeployFailed             string
 	KeyExportTitle              string
 	KeyExportedFmt              string
 	KeyExportReadFailed         string
@@ -956,6 +1099,17 @@ type Messages struct {
 	KeyDeleteDescriptionFmt     string
 	KeyDeleteConfirm            string
 	KeyDeletedFmt               string
+	KeyEdit                     string
+	KeyCopyPrivate              string
+	KeyEditHostsFollowFmt       string
+	KeyEditSubmit               string
+	KeyEditReadFailed           string
+	KeyPrivateCopiedFmt         string
+	KeyEditedFmt                string
+	KeyEditReplacedFmt          string
+	KeyEditUnverified           string
+	KeyShow                     string
+	KeyHide                     string
 
 	// Local SSH port forwarding.
 	ForwardTitle                  string
@@ -1017,6 +1171,7 @@ type Messages struct {
 	ForwardFieldRelay             string
 	ForwardRelayPlaceholder       string
 	ForwardRefusedHint            string
+	ForwardRemoteRefusedHint      string
 	ForwardRelayRefused           string
 	ErrForwardRelayFmt            string
 	ForwardDestinationPlaceholder string
@@ -1116,39 +1271,50 @@ type Messages struct {
 	HostPickerNoMatches string
 
 	// SFTP remote-file page.
-	SFTPFiles            string
-	SFTPUp               string
-	SFTPRefresh          string
-	SFTPDownload         string
-	SFTPUpload           string
-	SFTPUploadDirectory  string
-	SFTPNewDirectory     string
-	SFTPSudoEnable       string
-	SFTPSudoDisable      string
-	SFTPModeToggle       string
-	SFTPSudoHint         string
-	SFTPSudoPassword     string
-	SFTPSudoBusy         string
-	SudoCommandsEnable   string
-	SudoCommandsDisable  string
-	SudoCommandsHint     string
-	DashboardSudoEnable  string
-	DashboardSudoDisable string
-	DashboardSudoHint    string
-	SFTPOpen             string
-	SFTPRename           string
-	SFTPMove             string
-	SFTPDelete           string
-	SFTPPermissions      string
-	SFTPCancelTransfer   string
-	SFTPLoading          string
-	SFTPUnavailable      string
-	SFTPCanceling        string
-	SFTPCanceled         string
-	SFTPSaveTitle        string
-	SFTPSaveCanceled     string
-	SFTPEmpty            string
-	SFTPErrorFmt         string
+	SFTPFiles               string
+	SFTPUp                  string
+	SFTPRefresh             string
+	SFTPDownload            string
+	SFTPUpload              string
+	SFTPUploadDirectory     string
+	SFTPNewFile             string
+	SFTPNewDirectory        string
+	SFTPSudoEnable          string
+	SFTPSudoTitle           string
+	SFTPSudoDisable         string
+	SFTPModeToggle          string
+	SFTPSudoHint            string
+	SFTPSudoPassword        string
+	SudoPasswordPlaceholder string
+	SudoSessionOnlyNote     string
+	SudoConfirmEnable       string
+	SFTPSudoBusy            string
+	SudoCommandsEnable      string
+	SudoCommandsTitle       string
+	SudoCommandsDisable     string
+	SudoCommandsHint        string
+	DashboardSudoEnable     string
+	DashboardSudoTitle      string
+	DashboardSudoDisable    string
+	DashboardSudoHint       string
+	SFTPOpen                string
+	SFTPRename              string
+	SFTPMove                string
+	SFTPDelete              string
+	SFTPPermissions         string
+	SFTPCancelTransfer      string
+	SFTPLoading             string
+	SFTPUnavailable         string
+	SFTPCanceling           string
+	SFTPCanceled            string
+	SFTPSaveTitle           string
+	SFTPSaveCanceled        string
+	SFTPEmpty               string
+	SFTPErrorFmt            string
+	// SFTPErrorCopied confirms that clicking the panel's error line copied it;
+	// SFTPErrorCopyHint is what the line's tooltip says a click does.
+	SFTPErrorCopied   string
+	SFTPErrorCopyHint string
 	// SFTPDedicatedConnecting is the panel's status while the connection it
 	// opens for itself because the session's transport refused another channel
 	// is being made. SFTPDedicatedFailedFmt is why that connection did not come
@@ -1175,20 +1341,24 @@ type Messages struct {
 	SFTPOverwriteTitle          string
 	SFTPOverwriteDescriptionFmt string
 	SFTPOverwriteConfirm        string
+	SFTPNewFileTitle            string
+	SFTPFileName                string
+	SFTPCreateFile              string
+	SFTPErrFileRequired         string
+	SFTPCreatingFileFmt         string
+	SFTPFileCreatedFmt          string
 	SFTPNewDirectoryTitle       string
 	SFTPDirectoryName           string
 	SFTPCreateDirectory         string
 	SFTPErrDirectoryRequired    string
 	SFTPErrDirectoryExists      string
 	SFTPErrPermissionDenied     string
+	SFTPErrReadOnlyLocation     string
 	SFTPCreatingDirectoryFmt    string
 	SFTPDirectoryCreatedFmt     string
-	SFTPRenameTitle             string
-	SFTPRenameDescription       string
 	SFTPNewName                 string
-	SFTPRenameSubmit            string
 	SFTPErrRenameInvalid        string
-	SFTPErrRenameSame           string
+	SFTPErrNameEncodingFmt      string
 	SFTPRenamingFmt             string
 	SFTPRenamedFmt              string
 	SFTPMoveTitle               string
@@ -1226,10 +1396,12 @@ type Messages struct {
 	SFTPDeleteForcePartialFmt   string
 	SFTPDeletingFmt             string
 	SFTPDeletingCountFmt        string
+	SFTPDeletingProgressFmt     string
 	SFTPDeletedFmt              string
 	SFTPDeletedCountFmt         string
 	SFTPPermissionsTitle        string
 	SFTPPermissionsDescription  string
+	SFTPPermissionsRecursive    string
 	SFTPPermissionsMode         string
 	SFTPPermissionsSubmit       string
 	SFTPPermissionsOwner        string
@@ -1270,6 +1442,9 @@ type Messages struct {
 	SFTPEditConflictDescription string
 	SFTPEditReloadConfirm       string
 
+	SFTPChangingPermissionsCountFmt string
+	SFTPPermissionsChangedCountFmt  string
+
 	// SFTPDownloadConflictTitle and its descriptions ask what a download whose
 	// local name is taken should do. The count variant names a whole selection.
 	SFTPDownloadConflictTitle          string
@@ -1279,9 +1454,10 @@ type Messages struct {
 	SFTPDownloadKeepBoth               string
 
 	// Opt-in remote resource monitoring in the terminal info bar.
-	StatsMeasuring   string
-	StatsUnsupported string
-	StatsUnavailable string
+	StatsMeasuring      string
+	StatsUnsupported    string
+	StatsUnavailable    string
+	StatsCommandRefused string
 
 	// Terminal find bar.
 	TerminalFindLabel        string
@@ -1350,7 +1526,7 @@ func For(language Language) Messages {
 		messages.History = chineseHistory
 		messages.Completion = chineseCompletion
 		messages.SSHSync = chineseSSHSync
-		messages.Desktop = chineseDesktop
+		messages.Desktop, messages.WSL = chineseDesktop, chineseWSL
 		messages.About = chineseAbout
 		return messages
 	case TraditionalChinese:
@@ -1365,7 +1541,7 @@ func For(language Language) Messages {
 		messages.History = traditionalHistory
 		messages.Completion = traditionalCompletion
 		messages.SSHSync = traditionalSSHSync
-		messages.Desktop = traditionalDesktop
+		messages.Desktop, messages.WSL = traditionalDesktop, traditionalWSL
 		messages.About = traditionalAbout
 		return messages
 	default:
@@ -1380,7 +1556,7 @@ func For(language Language) Messages {
 		messages.History = englishHistory
 		messages.Completion = englishCompletion
 		messages.SSHSync = englishSSHSync
-		messages.Desktop = englishDesktop
+		messages.Desktop, messages.WSL = englishDesktop, englishWSL
 		messages.About = englishAbout
 		return messages
 	}

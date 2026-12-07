@@ -108,6 +108,9 @@ func structured(value any, text string) Result {
 }
 
 func (g Gate) runHostTool(ctx context.Context, name string, raw []byte) (Result, bool) {
+	if name == tools.NameHostResources || name == tools.NameHostActivity {
+		return g.runHostStatusTool(ctx, name, raw)
+	}
 	if name == tools.NameUploadSelected {
 		backend, ok := g.Backend.(SelectedUploader)
 		if !ok || g.Target == nil {
@@ -279,7 +282,11 @@ func (g Gate) runHostTool(ctx context.Context, name string, raw []byte) (Result,
 			if err != nil {
 				return failure(err), true
 			}
-			return structured(result, ""), true
+			reply := structured(result, "")
+			if args.Wait && (result.State != "completed" || result.Error != "") {
+				reply.IsError = true
+			}
+			return reply, true
 		}
 		query, err := tools.DecodeTransferQuery(raw, name == tools.NameTransferCancel)
 		if err != nil {

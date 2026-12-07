@@ -14,15 +14,18 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/vivaui/viva/gfx"
-	"github.com/vivaui/viva/text"
-	"github.com/vivaui/viva/ui"
+	"motty/internal/ai/cli"
+	"motty/internal/ai/llm"
 	"motty/internal/ai/mcp"
 	"motty/internal/ai/probe"
 	"motty/internal/ai/reasoning"
 	"motty/internal/ai/store"
 	"motty/internal/aiproviderimport"
 	"motty/internal/vault"
+
+	"github.com/vivaui/viva/gfx"
+	"github.com/vivaui/viva/text"
+	"github.com/vivaui/viva/ui"
 )
 
 // The assistant's settings section is a part of the Settings page. Its state
@@ -53,11 +56,13 @@ var (
 	hitAISetFormName        = tree.ID(aiSettingsHits, "ai-set-form-name")
 	hitAISetFormURL         = tree.ID(aiSettingsHits, "ai-set-form-url")
 	hitAISetFormModelsURL   = tree.ID(aiSettingsHits, "ai-set-form-models-url")
+	hitAISetFormProxy       = tree.ID(aiSettingsHits, "ai-set-form-proxy")
 	hitAISetFormKey         = tree.ID(aiSettingsHits, "ai-set-form-key")
 	hitAISetFormCLIPath     = tree.ID(aiSettingsHits, "ai-set-form-cli-path")
 	hitAISetConfirmCancel   = tree.ID(aiSettingsHits, "ai-set-confirm-cancel")
 	hitAISetConfirmAction   = tree.ID(aiSettingsHits, "ai-set-confirm-action")
 	hitAISetFetchModels     = tree.ID(aiSettingsHits, "ai-set-fetch-models")
+	hitAISetModelSearch     = tree.ID(aiSettingsHits, "ai-set-model-search")
 	hitAISetModelInput      = tree.ID(aiSettingsHits, "ai-set-model-input")
 	hitAISetModelAdd        = tree.ID(aiSettingsHits, "ai-set-model-add")
 	hitAISetModelPrev       = tree.ID(aiSettingsHits, "ai-set-model-prev")
@@ -77,6 +82,7 @@ var (
 	hitAISetHistory         = tree.ID(aiSettingsHits, "ai-set-history")
 	hitAISetClearHistory    = tree.ID(aiSettingsHits, "ai-set-clear-history")
 	hitAISetMCPEnabled      = tree.ID(aiSettingsHits, "ai-set-mcp-enabled")
+	hitAISetMCPPort         = tree.ID(aiSettingsHits, "ai-set-mcp-port")
 	hitAISetMCPCopy         = tree.ID(aiSettingsHits, "ai-set-mcp-copy")
 	hitAISetMCPCopyURL      = tree.ID(aiSettingsHits, "ai-set-mcp-copy-url")
 	hitAISetMCPCopyToken    = tree.ID(aiSettingsHits, "ai-set-mcp-copy-token")
@@ -169,6 +175,7 @@ const (
 	aiFormFocusCLIPath
 	aiFormFocusURL
 	aiFormFocusModelsURL
+	aiFormFocusProxy
 	aiFormFocusKey
 )
 
@@ -185,6 +192,7 @@ type aiSettingsUI struct {
 	name           text.Editor
 	baseURL        text.Editor
 	modelsURL      text.Editor
+	proxyURL       text.Editor
 	apiKey         text.Editor
 	cliPath        text.Editor
 	cliAutoPath    string
@@ -192,23 +200,33 @@ type aiSettingsUI struct {
 	authStyle      string // Anthropic only; empty means the API key default
 	apiFormat      string // OpenAI-compatible only; empty means Chat Completions
 	hadKey         bool
-	formErr        string
-	formFocus      aiFormFocus
+	// keySaved says apiKey holds the key read from the vault when the form
+	// opened; emptying such a field removes the saved key. savedKey is that
+	// key, so an unchanged field writes nothing back.
+	keySaved         bool
+	savedKey         string
+	formErr          string
+	formErrSelection ui.TextSelectionState // what the user selected of formErr, to copy it
+	formFocus        aiFormFocus
 	// deleteID is the provider the delete question is about.
 	deleteID string
 
-	selected    string // provider whose models are listed
-	page        int    // page of that provider's models
-	modelFilter aiModelFilter
-	modelSort   aiModelSort
-	modelInput  text.Editor
-	stepsInput  text.Editor
-	// modelField and stepsField are the page's handles on those editors, bound
-	// once before the page declares them.
-	modelField, stepsField ui.Field
+	selected        string // provider whose models are listed
+	page            int    // page of that provider's models
+	modelFilter     aiModelFilter
+	modelSort       aiModelSort
+	modelSearch     text.Editor
+	modelSearchLast string
+	modelInput      text.Editor
+	stepsInput      text.Editor
+	mcpPortInput    text.Editor
+	// Field handles are bound once before the page declares them.
+	modelSearchField, modelField, stepsField, mcpPortField ui.Field
 	// stepsEditing says the step field is being typed into; the stored setting
 	// changes when the edit is committed.
-	stepsEditing bool
+	stepsEditing    bool
+	mcpPortEditing  bool
+	targetLimitEdit numberStepperEdit
 
 	probeResults    map[string]map[string]probe.Result
 	probeCancel     context.CancelFunc
@@ -225,6 +243,7 @@ type aiSettingsUI struct {
 	fetched            bool // a fetch ended: with fetchCount models, or fetchErr
 	fetchCount         int
 	fetchErr           string
+	fetchUnsupported   bool
 	modelErr           string
 	notice             string // why the last change could not be stored
 	clearedDone        bool
@@ -244,12 +263,13 @@ type aiSettingsUI struct {
 
 	// The provider import dialog. The candidates carry credentials until the
 	// dialog closes or the import ends; only key presence is ever painted.
-	importStep       aiImportStep
-	importSources    []aiproviderimport.SourceInfo
-	importCandidates []aiproviderimport.Candidate
-	importSelected   map[int]bool
-	importErr        string
-	importResult     aiImportResult
+	importStep         aiImportStep
+	importSources      []aiproviderimport.SourceInfo
+	importCandidates   []aiproviderimport.Candidate
+	importSelected     map[int]bool
+	importErr          string
+	importErrSelection ui.TextSelectionState // what the user selected of importErr, to copy it
+	importResult       aiImportResult
 
 	// The reasoning configuration dialog for a model.
 	reasoningModelName  string
@@ -264,7 +284,11 @@ type aiSettingsUI struct {
 	formCLIPath   ui.Field
 	formBaseURL   ui.Field
 	formModelsURL ui.Field
+	formProxyURL  ui.Field
 	formAPIKey    ui.Field
+	// proxyHadPassword says a proxy password is in the vault; leaving the proxy
+	// address unchanged keeps it.
+	proxyHadPassword bool
 	// inputBound says the model-name and step-count fields are bound.
 	inputBound bool
 	// formKeyShown shows the API key instead of its bullets.
@@ -286,6 +310,21 @@ func (state *State) aiSettingsOpened() {
 		state.ai.cfg.agentDataDir = filepath.Dir(state.options.KnownHostsPath)
 		state.ai.cfg.agentPreviewConfig = ""
 	}
+	state.aiAutoFetchCLIModels()
+}
+
+// aiAutoFetchCLIModels runs on settings/provider events, never in painting.
+func (state *State) aiAutoFetchCLIModels() {
+	provider, ok := state.aiSelectedProvider()
+	if !ok || !provider.Enabled || !store.IsCLIKind(provider.Kind) || state.ai.storeErr != nil {
+		return
+	}
+	state.ai.cfg.selected = provider.ID
+	if f := state.ai.cfg.fetch; f != nil && f.providerID == provider.ID {
+		return
+	}
+	state.cancelAIFetch()
+	state.aiFetchModels()
 }
 
 // The step-count field accepts this range. The agent treats a zero MaxSteps as
@@ -299,8 +338,8 @@ func aiClampSteps(steps int) int {
 	return min(max(steps, aiStepsMin), aiStepsMax)
 }
 
-// stepDigit accepts the characters a step count may hold.
-func stepDigit(r rune) bool { return r >= '0' && r <= '9' }
+// decimalDigit accepts the digits used by numeric settings fields.
+func decimalDigit(r rune) bool { return r >= '0' && r <= '9' }
 
 // newStepsInput is the step count's editor, holding value, with the digits and
 // length the field accepts. An editor is restricted when it is made: clearing one
@@ -308,7 +347,14 @@ func stepDigit(r rune) bool { return r >= '0' && r <= '9' }
 // life.
 func newStepsInput(value string) text.Editor {
 	var editor text.Editor
-	editor.Restrict(stepDigit, 3)
+	editor.Restrict(decimalDigit, 3)
+	editor.Insert(value)
+	return editor
+}
+
+func newMCPPortInput(value string) text.Editor {
+	var editor text.Editor
+	editor.Restrict(decimalDigit, 5)
 	editor.Insert(value)
 	return editor
 }
@@ -319,6 +365,37 @@ func newModelInput() text.Editor {
 	var model text.Editor
 	model.Restrict(modelNameRune, 200)
 	return model
+}
+
+// newModelSearch returns an empty model search editor with single-line and length limits.
+func newModelSearch() text.Editor {
+	var search text.Editor
+	search.Restrict(printableLine, 200)
+	return search
+}
+
+// aiModelSearchQuery returns the normalized search query for the model list.
+func (state *State) aiModelSearchQuery() string {
+	return strings.ToLower(strings.TrimSpace(state.ai.cfg.modelSearch.String()))
+}
+
+// aiModelMatchesSearch reports whether a model's name or localized label matches
+// every whitespace-separated token in query (case-insensitively).
+func aiModelMatchesSearch(name, displayLabel, query string) bool {
+	if query == "" {
+		return true
+	}
+	lowerName := strings.ToLower(name)
+	lowerLabel := ""
+	if displayLabel != "" && displayLabel != name {
+		lowerLabel = strings.ToLower(displayLabel)
+	}
+	for _, token := range strings.Fields(query) {
+		if !strings.Contains(lowerName, token) && (lowerLabel == "" || !strings.Contains(lowerLabel, token)) {
+			return false
+		}
+	}
+	return true
 }
 
 // aiSetSteps stores a step count, clamped to the range the field accepts.
@@ -364,13 +441,59 @@ func (state *State) aiCommitSteps() {
 	state.aiSetSteps(steps)
 }
 
+func (state *State) aiBeginMCPPortEdit() {
+	cfg := &state.ai.cfg
+	if cfg.mcpPortEditing {
+		return
+	}
+	value := ""
+	if port := state.ai.settings.mcpPort; port != 0 {
+		value = strconv.Itoa(port)
+	}
+	cfg.mcpPortInput = newMCPPortInput(value)
+	cfg.mcpPortInput.SetSelection(text.Range{Start: 0, End: cfg.mcpPortInput.RuneCount()})
+	cfg.mcpPortEditing = true
+}
+
+func (state *State) aiCommitMCPPort() {
+	cfg := &state.ai.cfg
+	if !cfg.mcpPortEditing {
+		return
+	}
+	cfg.mcpPortEditing = false
+	value := strings.TrimSpace(cfg.mcpPortInput.String())
+	cfg.mcpPortInput = newMCPPortInput("")
+	port, err := parseMCPFixedPort(value)
+	if err != nil {
+		cfg.notice = state.messages.AISettings.MCPPortInvalid
+		return
+	}
+	if port == state.ai.settings.mcpPort && state.ai.mcpError == "" {
+		return
+	}
+	value = ""
+	if port != 0 {
+		value = strconv.Itoa(port)
+	}
+	state.aiPut("ai.mcp.fixed_port", value)
+}
+
 func (state *State) aiSettingsClick(id gfx.ID) bool {
 	if !state.aiSettingsVisible() {
 		return false
 	}
 	cfg := &state.ai.cfg
+	if tree.Within(id.Scope(), aiSettingsHits) {
+		cfg.clearedDone, cfg.copied, cfg.tokenReset, cfg.notice = false, aiCopyIdle, false, ""
+	}
+	if cfg.dialog == aiDialogNone && cfg.mcpPortEditing && id != hitAISetMCPPort {
+		state.aiCommitMCPPort()
+	}
 	if cfg.dialog == aiDialogNone && cfg.stepsEditing && id != hitAISetStepsValue && id != hitAISetStepsMinus && id != hitAISetStepsPlus {
 		state.aiCommitSteps()
+	}
+	if cfg.dialog == aiDialogNone && cfg.targetLimitEdit.editing && id != hitAISetTargetLimitValue && id != hitAISetTargetLimitMinus && id != hitAISetTargetLimitPlus {
+		state.aiCommitTargetLimit()
 	}
 	if cfg.dialog != aiDialogNone {
 		state.aiDialogClick(id)
@@ -379,8 +502,13 @@ func (state *State) aiSettingsClick(id gfx.ID) bool {
 	if !tree.Within(id.Scope(), aiSettingsHits) {
 		return false
 	}
-	cfg.clearedDone, cfg.copied, cfg.tokenReset, cfg.notice = false, aiCopyIdle, false, ""
 	switch {
+	case id == hitAISetTargetLimitMinus:
+		state.aiTargetLimitBy(-1)
+	case id == hitAISetTargetLimitPlus:
+		state.aiTargetLimitBy(1)
+	case id == hitAISetTargetLimitValue:
+		state.aiBeginTargetLimitEdit()
 	case id == hitAISetStepsMinus:
 		state.aiStepBy(-1)
 	case id == hitAISetStepsPlus:
@@ -478,6 +606,8 @@ func (state *State) aiSettingsClick(id gfx.ID) bool {
 		}
 	case id == hitAISetMCPEnabled:
 		state.aiPut("ai.mcp.enabled", onOff(!state.ai.settings.mcpEnabled))
+	case id == hitAISetMCPPort:
+		state.aiBeginMCPPortEdit()
 	case state.aiAgentClick(id):
 	case id == hitAISetMCPCopy:
 		state.aiCopyClientConfig()
@@ -616,11 +746,13 @@ func (state *State) aiImportDialogClick(id gfx.ID) {
 func (state *State) aiCloseDialog() {
 	cfg := &state.ai.cfg
 	cfg.dialog, cfg.editID, cfg.deleteID, cfg.formErr, cfg.hadKey = aiDialogNone, "", "", "", false
+	cfg.keySaved, cfg.savedKey = false, ""
 	cfg.formFocus = aiFormFocusNone
 	cfg.notice = ""
-	cfg.name, cfg.baseURL, cfg.modelsURL, cfg.apiKey = text.Editor{}, text.Editor{}, text.Editor{}, text.Editor{}
+	cfg.name, cfg.baseURL, cfg.modelsURL, cfg.proxyURL, cfg.apiKey = text.Editor{}, text.Editor{}, text.Editor{}, text.Editor{}, text.Editor{}
 	cfg.cliPath, cfg.authStyle, cfg.apiFormat = text.Editor{}, "", ""
 	cfg.cliAutoPath, cfg.cliPathMissing = "", false
+	cfg.proxyHadPassword = false
 	cfg.formKeyShown = false
 	// The import candidates hold credentials in memory; closing the dialog is
 	// also how they are forgotten.
@@ -638,17 +770,30 @@ func (state *State) aiSettingsPointer(event gfx.PointerEvent) (gfx.EventResult, 
 	// Pressing the step field selects the count as a whole and keeps the
 	// runtime from placing a caret inside it: typing replaces the value.
 	if state.aiSettingsVisible() && state.ai.cfg.dialog == aiDialogNone &&
+		event.Kind == gfx.PointerDown && event.Target == hitAISetTargetLimitValue &&
+		(event.Button == gfx.PointerButtonPrimary || event.Button == gfx.PointerButtonNone) {
+		state.aiBeginTargetLimitEdit()
+		return gfx.EventResult{Focus: hitAISetTargetLimitValue, FocusVisible: true, Handled: true, Repaint: true}, true
+	}
+	if state.aiSettingsVisible() && state.ai.cfg.dialog == aiDialogNone &&
 		event.Kind == gfx.PointerDown && event.Target == hitAISetStepsValue &&
 		(event.Button == gfx.PointerButtonPrimary || event.Button == gfx.PointerButtonNone) {
 		state.aiBeginStepsEdit()
 		return gfx.EventResult{Focus: hitAISetStepsValue, FocusVisible: true, Handled: true, Repaint: true}, true
+	}
+	if state.aiSettingsVisible() && state.ai.cfg.dialog == aiDialogNone &&
+		event.Kind == gfx.PointerDown && event.Target == hitAISetMCPPort &&
+		(event.Button == gfx.PointerButtonPrimary || event.Button == gfx.PointerButtonNone) {
+		state.aiBeginMCPPortEdit()
+		return gfx.EventResult{Focus: hitAISetMCPPort, FocusVisible: true, Handled: true, Repaint: true}, true
 	}
 	return gfx.EventResult{}, false
 }
 
 func (state *State) aiSettingsScroll(event gfx.ScrollEvent) (gfx.EventResult, bool) {
 	if state.ai.login != nil && state.ai.cfg.dialog == aiDialogCLILogin {
-		state.ai.login.term.screen.Scroll(int(event.StepY(state.cellHeight) / max(state.cellHeight, 1)))
+		_, rows := state.ai.login.term.screen.Size()
+		state.ai.login.term.screen.Scroll(int(event.StepYIn(state.cellHeight, float32(rows)*state.cellHeight) / max(state.cellHeight, 1)))
 		return gfx.EventResult{Handled: true, Repaint: true}, true
 	}
 	return gfx.EventResult{}, false
@@ -670,6 +815,39 @@ func (state *State) aiSettingsKey(event gfx.KeyEvent) (gfx.EventResult, bool) {
 		return gfx.EventResult{}, false // the alert's focus trap owns its keys
 	}
 	if cfg.dialog == aiDialogNone {
+		if cfg.targetLimitEdit.editing && event.Target != hitAISetTargetLimitValue {
+			state.aiCommitTargetLimit()
+		}
+		if cfg.targetLimitEdit.editing && event.Target == hitAISetTargetLimitValue {
+			if event.Key == gfx.KeyTab {
+				state.aiCommitTargetLimit()
+			}
+			switch event.Key {
+			case gfx.KeyEnter:
+				state.aiCommitTargetLimit()
+				return gfx.EventResult{Handled: true, Repaint: true}, true
+			case gfx.KeyEscape:
+				cfg.targetLimitEdit.editing = false
+				cfg.targetLimitEdit.input = newNumberInput("", 2)
+				return gfx.EventResult{Handled: true, Repaint: true}, true
+			}
+		}
+		if cfg.mcpPortEditing && event.Target != hitAISetMCPPort {
+			state.aiCommitMCPPort()
+		}
+		if cfg.mcpPortEditing && event.Target == hitAISetMCPPort {
+			if event.Key == gfx.KeyTab {
+				state.aiCommitMCPPort()
+			}
+			switch event.Key {
+			case gfx.KeyEnter:
+				state.aiCommitMCPPort()
+				return gfx.EventResult{Handled: true, Repaint: true}, true
+			case gfx.KeyEscape:
+				cfg.mcpPortEditing, cfg.mcpPortInput = false, newMCPPortInput("")
+				return gfx.EventResult{Handled: true, Repaint: true}, true
+			}
+		}
 		if cfg.stepsEditing && event.Target != hitAISetStepsValue {
 			state.aiCommitSteps()
 		}
@@ -687,10 +865,21 @@ func (state *State) aiSettingsKey(event gfx.KeyEvent) (gfx.EventResult, bool) {
 				return gfx.EventResult{Handled: true, Repaint: true}, true
 			}
 		}
+		if event.Target == hitAISetModelSearch && event.Key == gfx.KeyEscape {
+			if _, composing := cfg.modelSearch.Composition(); composing {
+				return gfx.EventResult{Handled: true}, true
+			}
+			if cfg.modelSearch.RuneCount() > 0 {
+				cfg.modelSearch = newModelSearch()
+				cfg.modelSearchLast = ""
+				cfg.page = 0
+				return gfx.EventResult{Handled: true, Repaint: true, Focus: hitAISetModelSearch}, true
+			}
+		}
 	}
 	if event.Key == gfx.KeyEnter && !event.Repeat {
 		switch {
-		case cfg.dialog == aiDialogProvider && (event.Target == hitAISetFormName || event.Target == hitAISetFormURL || event.Target == hitAISetFormModelsURL || event.Target == hitAISetFormKey || event.Target == hitAISetFormCLIPath):
+		case cfg.dialog == aiDialogProvider && (event.Target == hitAISetFormName || event.Target == hitAISetFormURL || event.Target == hitAISetFormModelsURL || event.Target == hitAISetFormProxy || event.Target == hitAISetFormKey || event.Target == hitAISetFormCLIPath):
 			state.aiSubmitProvider()
 			return gfx.EventResult{Handled: true, Repaint: true}, true
 		case cfg.dialog == aiDialogNone && event.Target == hitAISetModelInput:
@@ -715,8 +904,12 @@ func (state *State) aiSettingsEditor(hit gfx.ID) *text.Editor {
 		return &cfg.baseURL
 	case cfg.dialog == aiDialogProvider && hit == hitAISetFormModelsURL && !store.IsCLIKind(cfg.kind):
 		return &cfg.modelsURL
+	case cfg.dialog == aiDialogProvider && hit == hitAISetFormProxy && !store.IsCLIKind(cfg.kind):
+		return &cfg.proxyURL
 	case cfg.dialog == aiDialogProvider && hit == hitAISetFormKey && !store.IsCLIKind(cfg.kind):
 		return &cfg.apiKey
+	case hit == hitAISetMCPPort:
+		return &cfg.mcpPortInput
 	}
 	return nil
 }
@@ -774,10 +967,13 @@ func (state *State) aiSelectProvider(index int) {
 	}
 	cfg := &state.ai.cfg
 	if cfg.selected != state.ai.providers[index].ID {
+		state.cancelAIFetch()
 		cfg.selected, cfg.page, cfg.modelErr = state.ai.providers[index].ID, 0, ""
 		cfg.fetched, cfg.fetchErr = false, ""
 		cfg.modelInput = newModelInput()
+		cfg.modelSearch, cfg.modelSearchLast = newModelSearch(), ""
 		cfg.modelFilter, cfg.modelSort = aiModelFilterAll, aiModelSortDefault
+		state.aiAutoFetchCLIModels()
 	}
 }
 
@@ -808,7 +1004,8 @@ func (state *State) aiToggleProvider(index int) {
 }
 
 // aiOpenProviderForm opens the provider dialog for a new provider (id empty)
-// or to edit one. The saved key is never copied into the form.
+// or to edit one. Editing puts the saved key in the field, masked, as the host
+// dialog does with a saved password; the field's eye button shows it.
 func (state *State) aiOpenProviderForm(id string) {
 	cfg := &state.ai.cfg
 	if _, err := state.aiStore(); err != nil {
@@ -822,6 +1019,7 @@ func (state *State) aiOpenProviderForm(id string) {
 	// silently shorten such a provider when it is opened for an unrelated edit.
 	cfg.baseURL.Restrict(printableLine, aiproviderimport.MaxURLRunes)
 	cfg.modelsURL.Restrict(printableLine, aiproviderimport.MaxURLRunes)
+	cfg.proxyURL.Restrict(printableLine, aiproviderimport.MaxURLRunes)
 	cfg.apiKey.Restrict(printableLine, 600)
 	cfg.cliPath.Restrict(printableLine, 4096)
 	if id == "" {
@@ -833,12 +1031,37 @@ func (state *State) aiOpenProviderForm(id string) {
 		return
 	}
 	cfg.editID, cfg.kind, cfg.hadKey = provider.ID, provider.Kind, provider.HasKey
+	cfg.proxyHadPassword = provider.HasProxyPassword
 	cfg.authStyle, cfg.apiFormat = provider.AuthStyle, provider.APIFormat
 	cfg.name.Insert(provider.Name)
 	cfg.baseURL.Insert(provider.BaseURL)
 	cfg.modelsURL.Insert(provider.ModelsURL)
+	cfg.proxyURL.Insert(provider.ProxyURL)
 	cfg.cliPath.Insert(provider.CLIPath)
+	if provider.HasKey && !store.IsCLIKind(provider.Kind) {
+		state.prefillProviderKey(provider.ID)
+	}
 	state.aiDiscoverCLIPath()
+}
+
+// prefillProviderKey puts a provider's saved key into the open edit form, as the
+// host dialog prefills a saved password: the field is masked, the eye button
+// shows it, and emptying it removes the key. A vault that cannot answer leaves
+// the field empty, which saving reads as "keep what is saved".
+func (state *State) prefillProviderKey(providerID string) {
+	cfg := &state.ai.cfg
+	opened := state.secrets.vault
+	// An empty vault has nothing to read; asking it would still open the key
+	// store for a key that does not exist yet.
+	if opened == nil || opened.Len() == 0 || opened.NeedsConversion() {
+		return
+	}
+	value, found, err := opened.Get(aiKeySecretName(providerID))
+	if err != nil || !found || value == "" {
+		return
+	}
+	cfg.apiKey.Insert(value)
+	cfg.keySaved, cfg.savedKey = true, value
 }
 
 // printableLine accepts what a one-line field may hold: no control characters
@@ -872,11 +1095,21 @@ func (state *State) aiSubmitProvider() {
 	name := strings.TrimSpace(cfg.name.String())
 	base := strings.TrimSpace(cfg.baseURL.String())
 	modelsURL := strings.TrimSpace(cfg.modelsURL.String())
+	proxyRaw := strings.TrimSpace(cfg.proxyURL.String())
 	key := strings.TrimSpace(cfg.apiKey.String())
 	cliProvider := store.IsCLIKind(cfg.kind)
+	proxyAddress, proxyPassword, proxyOK := llm.ParseProxyURL(proxyRaw)
 	if cliProvider {
-		base, modelsURL, key = "", "", ""
+		base, modelsURL, proxyRaw, key = "", "", "", ""
+		proxyAddress, proxyPassword, proxyOK = "", "", true
 	}
+	// keepsKey is an empty field on a provider whose saved key the form could
+	// not read (a vault it could not open): that is "keep what is saved", not
+	// "no key". An empty field on a form that showed the key is the user
+	// removing it. keyChanged is false when the field still holds what it was
+	// filled with, so saving leaves the vault alone.
+	keepsKey := !cliProvider && key == "" && cfg.hadKey && !cfg.keySaved
+	keyChanged := key != cfg.savedKey
 	switch {
 	case name == "":
 		cfg.formErr = m.ErrFormName
@@ -890,12 +1123,19 @@ func (state *State) aiSubmitProvider() {
 		cfg.formErr = m.ErrFormModelsURL
 		cfg.formFocus = aiFormFocusModelsURL
 		return
-	case !cliProvider && base == "" && key == "" && !cfg.hadKey:
+	case !cliProvider && !proxyOK:
+		cfg.formErr = m.ErrFormProxyURL
+		cfg.formFocus = aiFormFocusProxy
+		return
+	case !cliProvider && base == "" && key == "" && !keepsKey:
 		cfg.formErr = m.ErrFormKey
 		cfg.formFocus = aiFormFocusKey
 		return
 	}
-	provider := store.Provider{ID: cfg.editID, Name: name, Kind: cfg.kind, BaseURL: base, ModelsURL: modelsURL, APIKey: key, HasKey: key != "", Enabled: true}
+	provider := store.Provider{
+		ID: cfg.editID, Name: name, Kind: cfg.kind, BaseURL: base, ModelsURL: modelsURL,
+		ProxyURL: proxyAddress, APIKey: key, HasKey: key != "", Enabled: true,
+	}
 	if cliProvider {
 		provider.CLIPath = strings.TrimSpace(cfg.cliPath.String())
 		if provider.CLIPath == cfg.cliAutoPath {
@@ -909,28 +1149,57 @@ func (state *State) aiSubmitProvider() {
 	// A new provider, or one reached differently, has models nobody has listed yet.
 	refetch := cfg.editID == ""
 	resetAuth := false
+	old, editing := store.Provider{}, false
 	if cfg.editID == "" {
 		provider.ID = newProviderID()
-	} else if old, ok := state.aiProviderByID(cfg.editID); ok {
+	} else if previous, ok := state.aiProviderByID(cfg.editID); ok {
+		old, editing = previous, true
 		provider.Enabled = old.Enabled
-		if key == "" && !cliProvider {
-			provider.APIKey, provider.HasKey = old.APIKey, old.HasKey // the field is left empty to keep the key
+		if keepsKey {
+			provider.APIKey, provider.HasKey = old.APIKey, old.HasKey
 		}
-		refetch = provider.Kind != old.Kind || provider.BaseURL != old.BaseURL || provider.ModelsURL != old.ModelsURL || provider.APIKey != old.APIKey || provider.CLIPath != old.CLIPath
+		refetch = provider.Kind != old.Kind || provider.BaseURL != old.BaseURL || provider.ModelsURL != old.ModelsURL ||
+			provider.ProxyURL != old.ProxyURL || keyChanged || provider.CLIPath != old.CLIPath
 		resetAuth = cliProvider && (provider.Kind != old.Kind || provider.CLIPath != old.CLIPath)
 	}
-	db, err := state.aiStore()
-	if err == nil && key != "" {
-		err = state.aiSaveKey(provider.ID, key)
+	// A proxy password is a secret like the API key: the URL keeps only the
+	// address and user name, and the password goes to the vault.
+	var proxyChanges []vault.Change
+	if proxyPassword != "" {
+		provider.HasProxyPassword = true
+		proxyChanges = append(proxyChanges, vault.Change{Name: aiProxyPasswordSecretName(provider.ID), Value: proxyPassword})
+	} else if editing && proxyAddress == old.ProxyURL {
+		provider.HasProxyPassword = old.HasProxyPassword
+	} else if editing && old.HasProxyPassword {
+		proxyChanges = append(proxyChanges, vault.Change{Name: aiProxyPasswordSecretName(provider.ID), Delete: true})
 	}
+	db, err := state.aiStore()
 	if err == nil {
-		err = db.SaveProvider(provider)
-		if err != nil && key != "" && cfg.editID == "" {
-			_ = state.secrets.vault.Delete(aiKeySecretName(provider.ID))
+		var changes []vault.Change
+		switch {
+		case keyChanged && key != "":
+			changes = append(changes, vault.Change{Name: aiKeySecretName(provider.ID), Value: key})
+		case keyChanged:
+			// The form showed the saved key and the user emptied it.
+			changes = append(changes, vault.Change{Name: aiKeySecretName(provider.ID), Delete: true})
+		}
+		changes = append(changes, proxyChanges...)
+		commit := func() error { return db.SaveProvider(provider) }
+		switch {
+		case len(changes) == 0:
+			err = commit()
+		case state.secrets.vault == nil:
+			err = errors.New(state.messages.VaultUnavailable)
+		default:
+			err = state.secrets.vault.ApplyWithCommit(changes, commit)
 		}
 	}
 	if err != nil {
-		cfg.formErr = fmt.Sprintf(m.ErrFormSaveFmt, state.aiScrub(err.Error(), key))
+		message := state.aiScrub(err.Error(), key)
+		if proxyPassword != "" {
+			message = strings.ReplaceAll(message, proxyPassword, "***")
+		}
+		cfg.formErr = fmt.Sprintf(m.ErrFormSaveFmt, message)
 		return
 	}
 	if cfg.editID == "" {
@@ -941,7 +1210,7 @@ func (state *State) aiSubmitProvider() {
 	}
 	state.aiCloseDialog()
 	state.aiWrote()
-	if refetch && provider.Enabled {
+	if (refetch || cliProvider) && provider.Enabled {
 		cfg.selected, cfg.page = provider.ID, 0
 		state.cancelAIFetch()
 		state.aiFetchModels()
@@ -960,6 +1229,17 @@ func (state *State) aiSaveKey(providerID, key string) error {
 	return nil
 }
 
+// deleteSecretsUntilError deletes the named secrets in order and stops at the
+// first failure, so that a later success cannot hide it.
+func deleteSecretsUntilError(names []string, del func(string) error) error {
+	for _, name := range names {
+		if err := del(name); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (state *State) aiDeleteProvider(id string) {
 	if state.ai.login != nil && state.ai.login.provider.ID == id {
 		state.aiStopCLILogin()
@@ -971,13 +1251,20 @@ func (state *State) aiDeleteProvider(id string) {
 	cfg := &state.ai.cfg
 	db, err := state.aiStore()
 	if err == nil {
-		// CLI providers have no API key. Asking for the master password just to
-		// delete one is both surprising and unnecessary.
+		// CLI providers have no API key or proxy password. Asking for the master
+		// password just to delete one is both surprising and unnecessary.
 		provider, hasProvider := state.aiProviderByID(id)
-		if opened := state.secrets.vault; hasProvider && provider.HasKey && opened != nil {
-			// The key goes first, so a failure leaves the provider whole. A locked
-			// vault is opened and the deletion tried again.
-			switch err = opened.Delete(aiKeySecretName(id)); {
+		if opened := state.secrets.vault; hasProvider && opened != nil {
+			var names []string
+			if provider.HasKey {
+				names = append(names, aiKeySecretName(id))
+			}
+			if provider.HasProxyPassword {
+				names = append(names, aiProxyPasswordSecretName(id))
+			}
+			// The secrets go first, so a failure leaves the provider whole. A
+			// locked vault is opened and the deletion tried again.
+			switch err = deleteSecretsUntilError(names, opened.Delete); {
 			case errors.Is(err, vault.ErrNeedsConversion):
 				state.openVaultUnlock(nil, func() { state.aiDeleteProvider(id) })
 				return
@@ -1001,6 +1288,7 @@ func (state *State) aiDeleteProvider(id string) {
 	}
 	if cfg.selected == id {
 		cfg.selected, cfg.page, cfg.fetched, cfg.modelErr = "", 0, false, ""
+		cfg.modelSearch, cfg.modelSearchLast = newModelSearch(), ""
 	}
 	state.aiWrote()
 }
@@ -1009,7 +1297,7 @@ func (state *State) aiDeleteProvider(id string) {
 // excluding non-chat models.
 func (state *State) aiModelsOf(providerID string) (total, enabled int) {
 	for _, model := range state.ai.models {
-		if model.ProviderID == providerID && probe.IsChatOrReasoningModel(model.Name) {
+		if model.ProviderID == providerID && state.aiOffersModel(providerID, model.Name) {
 			total++
 			if model.Enabled {
 				enabled++
@@ -1019,10 +1307,42 @@ func (state *State) aiModelsOf(providerID string) (total, enabled int) {
 	return total, enabled
 }
 
-// aiModelCounts reports the total, available, failed and enabled model counts.
+// CLI selectors are opaque; HTTP name heuristics cannot classify custom routes.
+func (state *State) aiOffersModel(providerID, name string) bool {
+	provider, _ := state.aiProviderByID(providerID)
+	return store.IsCLIKind(provider.Kind) || probe.IsChatOrReasoningModel(name)
+}
+
+// aiModelLabel names a model for display while its ID stays in Model.Name.
+func (state *State) aiModelLabel(isCLI bool, model store.Model) string {
+	if isCLI && model.Name == "default" {
+		return state.messages.AISettings.CLIDefaultModel
+	}
+	if model.DisplayName != "" {
+		return model.DisplayName
+	}
+	return model.Name
+}
+
+// aiModelMatchesQuery searches both the ID and the label.
+func (state *State) aiModelMatchesQuery(isCLI bool, model store.Model, query string) bool {
+	return query == "" || aiModelMatchesSearch(model.Name, state.aiModelLabel(isCLI, model), query)
+}
+
+// aiModelCounts reports the total, available, failed and enabled model counts
+// within the current search query.
 func (state *State) aiModelCounts(providerID string) (total, available, failed, enabled int) {
+	query := state.aiModelSearchQuery()
+	isCLI := false
+	if query != "" {
+		provider, _ := state.aiProviderByID(providerID)
+		isCLI = store.IsCLIKind(provider.Kind)
+	}
 	for _, model := range state.ai.models {
-		if model.ProviderID == providerID && probe.IsChatOrReasoningModel(model.Name) {
+		if model.ProviderID == providerID && state.aiOffersModel(providerID, model.Name) {
+			if !state.aiModelMatchesQuery(isCLI, model, query) {
+				continue
+			}
 			total++
 			if model.Enabled {
 				enabled++
@@ -1043,7 +1363,7 @@ func (state *State) aiModelCounts(providerID string) (total, available, failed, 
 func (state *State) aiAllChatModels(providerID string) []store.Model {
 	var list []store.Model
 	for _, model := range state.ai.models {
-		if model.ProviderID == providerID && probe.IsChatOrReasoningModel(model.Name) {
+		if model.ProviderID == providerID && state.aiOffersModel(providerID, model.Name) {
 			list = append(list, model)
 		}
 	}
@@ -1055,7 +1375,7 @@ func (state *State) aiFilteredModels(providerID string) []store.Model {
 
 	var base []store.Model
 	for _, model := range state.ai.models {
-		if model.ProviderID == providerID && probe.IsChatOrReasoningModel(model.Name) {
+		if model.ProviderID == providerID && state.aiOffersModel(providerID, model.Name) {
 			base = append(base, model)
 		}
 	}
@@ -1086,6 +1406,19 @@ func (state *State) aiFilteredModels(providerID string) []store.Model {
 		}
 	default:
 		filtered = append([]store.Model(nil), base...)
+	}
+
+	// 1.5 Filter by search query
+	if query := state.aiModelSearchQuery(); query != "" {
+		provider, _ := state.aiProviderByID(providerID)
+		isCLI := store.IsCLIKind(provider.Kind)
+		matched := filtered[:0]
+		for _, m := range filtered {
+			if state.aiModelMatchesQuery(isCLI, m, query) {
+				matched = append(matched, m)
+			}
+		}
+		filtered = matched
 	}
 
 	// 2. Sort
@@ -1253,7 +1586,7 @@ func (state *State) aiAddModel() {
 	}
 	// The list shows the models that can chat, so a name it would hide cannot be
 	// added either; otherwise the model would vanish the moment it was saved.
-	if !probe.IsChatOrReasoningModel(name) {
+	if !state.aiOffersModel(provider.ID, name) {
 		cfg.modelErr = state.messages.AISettings.ErrModelNotChat
 		return
 	}
@@ -1283,6 +1616,11 @@ func (state *State) aiAddModel() {
 		}
 	}
 	cfg.modelInput = newModelInput()
+	if query := state.aiModelSearchQuery(); query != "" && !aiModelMatchesSearch(name, "", query) {
+		cfg.modelSearch = newModelSearch()
+		cfg.modelSearchLast = ""
+		cfg.page = 0
+	}
 	state.aiWrote()
 }
 
@@ -1321,10 +1659,11 @@ func (state *State) aiFetchModels() {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	fetch := &aiFetch{providerID: provider.ID, cancel: cancel}
 	cfg.fetch, cfg.fetched, cfg.fetchErr, cfg.modelErr = fetch, false, "", ""
+	cfg.fetchUnsupported = false
 	key := provider.APIKey
 	go func() {
-		names, err := client.Models(ctx)
-		state.aiPost(func(s *State) { s.aiFetchDone(fetch, names, err, key) })
+		models, err := client.Models(ctx)
+		state.aiPost(func(s *State) { s.aiFetchDone(fetch, models, err, key) })
 	}()
 }
 
@@ -1337,46 +1676,68 @@ func (state *State) cancelAIFetch() {
 	}
 }
 
-func (state *State) aiFetchDone(fetch *aiFetch, names []string, err error, key string) {
+// aiFetchDone merges the fetched catalog with the user's existing model choices.
+func (state *State) aiFetchDone(fetch *aiFetch, models []llm.ModelInfo, err error, key string) {
 	cfg := &state.ai.cfg
 	if cfg.fetch != fetch {
 		return // cancelled or superseded
 	}
 	cfg.fetch = nil
 	fetch.cancel()
-	if err != nil {
+	provider, ok := state.aiProviderByID(fetch.providerID)
+	if !ok {
+		return
+	}
+	codex := provider.Kind == store.KindCodexCLI
+	cliProvider := store.IsCLIKind(provider.Kind)
+	cfg.fetchUnsupported = cliProvider && errors.Is(err, cli.ErrModelsUnsupported)
+	if err != nil && !cfg.fetchUnsupported {
 		cfg.fetched, cfg.fetchErr = true, state.aiScrub(err.Error(), key)
-		return
+		if codex && errors.Is(err, cli.ErrModelDiscovery) {
+			cfg.fetchErr = state.messages.AISettings.CodexModelsUnavailable
+		}
+		if !codex || len(models) == 0 || errors.Is(err, context.Canceled) {
+			return
+		}
 	}
-	if _, ok := state.aiProviderByID(fetch.providerID); !ok {
-		return
+
+	existing := state.aiModelList(fetch.providerID)
+	byName := make(map[string]store.Model, len(existing))
+	for _, old := range existing {
+		byName[old.Name] = old
 	}
-	// The new list replaces the old one, except what the user chose: models that
-	// are enabled or are the default stay even when the provider no longer lists
-	// them (a manually added model, say).
-	seen := make(map[string]bool, len(names))
+	seen := make(map[string]bool, len(models))
 	var merged []store.Model
-	for _, name := range names {
-		name = strings.TrimSpace(name)
-		if name == "" || seen[name] || !probe.IsChatOrReasoningModel(name) {
+	for _, info := range models {
+		name := strings.TrimSpace(info.ID)
+		if name == "" || seen[name] || (!cliProvider && !probe.IsChatOrReasoningModel(name)) {
 			continue
 		}
 		seen[name] = true
-		merged = append(merged, store.Model{ProviderID: fetch.providerID, Name: name})
+		model := store.Model{
+			ProviderID: fetch.providerID, Name: name, DisplayName: info.DisplayName,
+			Enabled: cliProvider, Discovered: cliProvider && name != "default",
+		}
+		if old, ok := byName[name]; ok {
+			model.Enabled, model.Discovered = old.Enabled, old.Discovered
+		}
+		merged = append(merged, model)
 		if len(merged) >= 2000 {
 			break
 		}
 	}
-	for _, old := range state.aiModelList(fetch.providerID) {
-		for index := range merged {
-			if merged[index].Name == old.Name {
-				merged[index].Enabled = old.Enabled
-			}
-		}
-		// What the user chose stays stored even when the list no longer shows
-		// it: a non-chat model saved by an earlier version is hidden from the
-		// list, not deleted from the database here.
-		if !seen[old.Name] && (old.Enabled || state.aiIsDefault(old.ProviderID, old.Name)) {
+	first := ""
+	if len(merged) > 0 {
+		first = merged[0].Name
+	}
+	// Only a complete CLI catalog can remove stale discoveries. Even then,
+	// keep manual entries, the default, and this conversation's explicit pick.
+	for _, old := range existing {
+		pinned := state.ai.modelPinned && state.ai.modelProvider == old.ProviderID && state.ai.modelName == old.Name
+		keep := state.aiIsDefault(old.ProviderID, old.Name) ||
+			(cliProvider && (err != nil || !old.Discovered || pinned)) ||
+			(!cliProvider && old.Enabled)
+		if !seen[old.Name] && keep {
 			merged = append(merged, old)
 		}
 	}
@@ -1385,13 +1746,9 @@ func (state *State) aiFetchDone(fetch *aiFetch, names []string, err error, key s
 	if derr == nil {
 		derr = db.SaveModels(fetch.providerID, merged)
 	}
-	// With no default model yet, the assistant cannot answer: take the first
-	// model that can chat, in the order the provider listed them.
-	if derr == nil && !state.aiHasDefault() {
-		if name := firstChatModel(names); name != "" {
-			if derr = db.SetModelEnabled(fetch.providerID, name, true); derr == nil {
-				derr = db.SetDefaultModel(fetch.providerID, name)
-			}
+	if derr == nil && !state.aiHasDefault() && first != "" {
+		if derr = db.SetModelEnabled(fetch.providerID, first, true); derr == nil {
+			derr = db.SetDefaultModel(fetch.providerID, first)
 		}
 	}
 	if derr != nil {
@@ -1399,21 +1756,10 @@ func (state *State) aiFetchDone(fetch *aiFetch, names []string, err error, key s
 		return
 	}
 	cfg.fetched, cfg.fetchCount = true, len(seen)
-	state.aiWrote()
-}
-
-// firstChatModel is the first of names the model list would keep; "" when there
-// is none. It shares probe's classification with the list, so a name that is
-// offered is a name that can become the default.
-func firstChatModel(names []string) string {
-	for _, name := range names {
-		name = strings.TrimSpace(name)
-		if name == "" || !probe.IsChatOrReasoningModel(name) {
-			continue
-		}
-		return name
+	if cliProvider && seen["default"] {
+		cfg.fetchCount--
 	}
-	return ""
+	state.aiWrote()
 }
 
 // aiClearHistory deletes every saved conversation and starts the panel afresh.
@@ -1510,11 +1856,20 @@ func (state *State) aiCancelProbe() {
 	}
 }
 
+// aiCanProbeModels reports whether the provider supports model probing.
+func aiCanProbeModels(kind string) bool {
+	return !store.IsCLIKind(kind) || kind == store.KindCodexCLI
+}
+
+// aiProbeConcurrency returns the dialog's choice or the provider's default.
 func (state *State) aiProbeConcurrency() int {
-	if state.ai.cfg.probeConcurrency <= 0 {
-		return 4
+	if concurrency := state.ai.cfg.probeConcurrency; concurrency > 0 {
+		return concurrency
 	}
-	return state.ai.cfg.probeConcurrency
+	if provider, ok := state.aiSelectedProvider(); ok && provider.Kind == store.KindCodexCLI {
+		return 1
+	}
+	return 4
 }
 
 func (state *State) aiProbeTimeout() time.Duration {
@@ -1524,9 +1879,10 @@ func (state *State) aiProbeTimeout() time.Duration {
 	return state.ai.cfg.probeTimeout
 }
 
+// aiProbeSingleModel tests the model selected by the row's latency button.
 func (state *State) aiProbeSingleModel(row int) {
 	provider, model, ok := state.aiModelOnPage(row)
-	if !ok || store.IsCLIKind(provider.Kind) {
+	if !ok || !aiCanProbeModels(provider.Kind) {
 		return
 	}
 	cfg := &state.ai.cfg
@@ -1568,6 +1924,7 @@ func (state *State) aiProbeSingleModel(row int) {
 	}()
 }
 
+// aiProbeAllModels probes every model of the selected provider.
 func (state *State) aiProbeAllModels() {
 	cfg := &state.ai.cfg
 	if cfg.probeCancel != nil {
@@ -1576,7 +1933,7 @@ func (state *State) aiProbeAllModels() {
 		return
 	}
 	provider, ok := state.aiSelectedProvider()
-	if !ok || store.IsCLIKind(provider.Kind) {
+	if !ok || !aiCanProbeModels(provider.Kind) {
 		return
 	}
 	provider, ready := state.aiKeyedProvider(provider, state.aiProbeAllModels)

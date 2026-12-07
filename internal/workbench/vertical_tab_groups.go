@@ -89,8 +89,11 @@ func (state *State) setVerticalTabsGrouping(enabled bool) bool {
 
 func (state *State) verticalSessionKey(session *Session) verticalTabKey {
 	host := session.host
-	if session.isLocal() {
+	if session.HostID == localHostID {
 		return verticalTabKey{local: true, shell: host.localShell}
+	}
+	if host.isWSL() {
+		return verticalTabKey{protocol: protocolWSL, address: state.sessionAddress(host), user: host.User}
 	}
 	address := strings.TrimSpace(host.Address)
 	user := strings.TrimSpace(host.User)
@@ -296,7 +299,7 @@ func (state *State) declareGroupedVerticalTabs(c ui.C, width float32, compact bo
 			if indent > 0 {
 				ui.Slot(c).Width(indent).Shrink(0)
 			}
-			state.verticalTabs.tabs = append(state.verticalTabs.tabs, state.declareWorkspaceTab(c, state.workspaceTabs[row.tab], max(width-indent, 0), verticalTabHeight, 0, true, compact, row.number))
+			state.verticalTabs.tabs = append(state.verticalTabs.tabs, state.declareWorkspaceTab(c, state.workspaceTabs[row.tab], max(width-indent, 0), verticalTabHeight, 0, gfx.Point{Y: state.verticalTabs.scroll + state.tabStrip.lead}, true, compact, row.number))
 		})
 	}
 }
@@ -391,7 +394,7 @@ func (state *State) focusVerticalTabRow(id gfx.ID) gfx.EventResult {
 			start := float32(index) * state.tabStrip.pitch
 			state.tabStrip.offset = min(state.tabStrip.offset, start)
 			state.tabStrip.offset = max(state.tabStrip.offset, start+verticalTabHeight-state.tabStrip.area.Height)
-			state.tabStrip.offset = min(max(state.tabStrip.offset, 0), state.tabStrip.max)
+			state.tabStrip.offset = state.tabStrip.clamp(state.tabStrip.offset)
 			break
 		}
 	}

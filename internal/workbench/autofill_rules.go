@@ -8,13 +8,14 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"motty/internal/autofill"
+	"motty/internal/otp"
+	"motty/internal/vault"
+
 	"github.com/vivaui/viva/components"
 	"github.com/vivaui/viva/gfx"
 	"github.com/vivaui/viva/text"
 	"github.com/vivaui/viva/ui"
-	"motty/internal/autofill"
-	"motty/internal/otp"
-	"motty/internal/vault"
 )
 
 // Autofill rules. The autofill package decides when a rule may answer; this file
@@ -70,6 +71,7 @@ type autofillUI struct {
 	send                        autofill.Send
 	enter                       bool
 	dialogError                 string
+	dialogErrorSelection        ui.TextSelectionState // what the user selected of dialogError, to copy it
 	// The dialog's fields are page fields: a row and a text for each, the text bound to the
 	// editor above; fixedShown reveals the fixed text.
 	rows        [4]ui.FormFieldState
@@ -125,6 +127,9 @@ func (state *State) scanAutofill(session *Session) {
 		return
 	}
 	line := screen.RowText(cursor.Y)
+	if state.answerLoginPassword(session, line) {
+		return
+	}
 	host := session.host
 	rule := t.autofill.Scan(line, state.autofillRules.rules, func(rule *autofill.Rule) bool {
 		return rule.AppliesTo(host.Label, host.Group)
@@ -179,10 +184,10 @@ func (state *State) scanPasswordAssist(session *Session, ruleLine string) {
 // requestAutofillFrames asks for the one frame that looks at a prompt once the
 // output has paused. A terminal that is quiet asks for nothing.
 func (state *State) requestAutofillFrames(canvas *gfx.Canvas) {
-	if !state.autofillRules.armed && !state.passwordAssistOn() {
+	now := state.now()
+	if !state.autofillRules.armed && !state.passwordAssistOn() && !state.loginPasswordOpen() {
 		return
 	}
-	now := state.now()
 	for index := range state.sessions {
 		session := &state.sessions[index]
 		t := session.term
@@ -190,7 +195,7 @@ func (state *State) requestAutofillFrames(canvas *gfx.Canvas) {
 			continue
 		}
 		// Only request a frame when a saved password could be offered.
-		if !state.autofillRules.armed && !state.passwordAssistWantsFrame(session) {
+		if !state.autofillRules.armed && !t.loginPassword.open && !state.passwordAssistWantsFrame(session) {
 			continue
 		}
 		if wait, pending := t.autofill.Pending(now); pending && (wait > 0 ||
@@ -599,7 +604,9 @@ func (state *State) declareAutofillBody(c ui.C) {
 		state.declareAutofillField(c, 3, hitAutofillScope, m.Scope, m.ScopePlaceholder, false)
 		state.declareDialogCheck(c, hitAutofillEnter, m.Enter, form.enter, 4, 0)
 		if form.dialogError != "" {
-			ui.Text(c, form.dialogError).FontSize(metrics.FontSizeS).Weight(gfx.WeightMedium).Color(pal.danger).LineHeight(18).MarginSides(15, 0, 0, 0)
+			ui.TextSelectionArea(c, &form.dialogErrorSelection).Children(func() {
+				ui.Text(c, form.dialogError).FontSize(metrics.FontSizeS).Weight(gfx.WeightMedium).Color(pal.danger).LineHeight(18).MarginSides(15, 0, 0, 0)
+			})
 		}
 	})
 	column.DrawOver(func(d *ui.DrawContext) {
@@ -626,7 +633,7 @@ func (state *State) declareAutofillField(c ui.C, i int, id gfx.ID, label, placeh
 	field.Invalid = form.dialogError != ""
 	field.Secure = secret && !form.fixedShown
 	ui.FormField(c, &form.rows[i], label).FillWidth().Height(dialogRowHeight(c.Theme())).Children(func() {
-		box := ui.TextFieldID(c, id, field, label, placeholder)
+		box := ui.TextField(c, field, label, placeholder, ui.WithID(id))
 		if secret {
 			icon, name := lucideIcons[iconEye], m.ShowSecret
 			if form.fixedShown {

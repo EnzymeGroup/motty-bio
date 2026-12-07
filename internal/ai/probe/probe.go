@@ -11,6 +11,8 @@ import (
 	"strings"
 	"time"
 
+	"motty/internal/ai/agent"
+	"motty/internal/ai/gate"
 	"motty/internal/ai/llm"
 	"motty/internal/ai/store"
 )
@@ -131,6 +133,9 @@ func IsOllamaProvider(provider store.Provider) bool {
 
 // ProbeModel tests whether a model endpoint is responsive and measures its latency.
 func ProbeModel(ctx context.Context, provider store.Provider, modelName string, client llm.Provider, timeout time.Duration) Result {
+	if provider.Kind == store.KindCodexCLI {
+		return probeCodexModel(ctx, modelName, client, timeout)
+	}
 	cat := ClassifyModel(modelName)
 	if cat == CategoryMedia {
 		return Result{
@@ -224,6 +229,45 @@ func ProbeModel(ctx context.Context, provider store.Provider, modelName string, 
 	}
 }
 
+// probeCodexModel times the first reply in a one-off Codex session without tools.
+func probeCodexModel(ctx context.Context, modelName string, client llm.Provider, timeout time.Duration) Result {
+	session, ok := client.(agent.SessionProvider)
+	if !ok {
+		return Result{Status: StatusFailed, Error: "no Codex session available", Timestamp: time.Now()}
+	}
+	if timeout <= 0 {
+		timeout = 15 * time.Second
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	start := time.Now()
+	var firstReply time.Time
+	err := session.RunSession(probeCtx, llm.Request{
+		Model:    modelName,
+		Messages: []llm.Message{{Role: llm.RoleUser, Text: "Reply with OK."}},
+	}, func(context.Context, llm.ToolCall) gate.Result {
+		return gate.Result{Text: "tools are disabled for model probes", IsError: true}
+	}, func(event llm.Event) {
+		if firstReply.IsZero() && event.Kind == llm.EventText && strings.TrimSpace(event.Text) != "" {
+			firstReply = time.Now()
+			cancel()
+		}
+	})
+	if !firstReply.IsZero() {
+		return Result{Status: StatusSuccess, Latency: firstReply.Sub(start), Timestamp: time.Now()}
+	}
+	if err != nil {
+		return Result{Status: StatusFailed, Error: err.Error(), Timestamp: time.Now()}
+	}
+	return Result{Status: StatusFailed, Error: "empty Codex reply", Timestamp: time.Now()}
+}
+
+func probeHTTPClient(provider store.Provider, timeout time.Duration) *http.Client {
+	client := llm.NewHTTPClient(llm.Config{ProxyURL: provider.ProxyURL, ProxyPassword: provider.ProxyPassword})
+	client.Timeout = timeout
+	return client
+}
+
 func probeOllama(ctx context.Context, provider store.Provider, modelName string, timeout time.Duration) (time.Duration, error) {
 	start := time.Now()
 	url := ollamaAPIBase(provider.BaseURL) + "/api/show"
@@ -237,7 +281,7 @@ func probeOllama(ctx context.Context, provider store.Provider, modelName string,
 		req.Header.Set("Authorization", "Bearer "+provider.APIKey)
 	}
 
-	client := &http.Client{Timeout: timeout}
+	client := probeHTTPClient(provider, timeout)
 	resp, err := client.Do(req)
 	if err != nil {
 		return 0, err
@@ -289,7 +333,7 @@ func probeEmbedding(ctx context.Context, provider store.Provider, modelName stri
 		req.Header.Set("Authorization", "Bearer "+provider.APIKey)
 	}
 
-	client := &http.Client{Timeout: timeout}
+	client := probeHTTPClient(provider, timeout)
 	resp, err := client.Do(req)
 	if err != nil {
 		return 0, err
@@ -324,7 +368,7 @@ func probeRerank(ctx context.Context, provider store.Provider, modelName string,
 		req.Header.Set("Authorization", "Bearer "+provider.APIKey)
 	}
 
-	client := &http.Client{Timeout: timeout}
+	client := probeHTTPClient(provider, timeout)
 	resp, err := client.Do(req)
 	if err != nil {
 		return 0, err

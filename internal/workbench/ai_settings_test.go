@@ -33,7 +33,7 @@ const testSecretKey = "sk-test-SECRET-0123456789"
 // with and can be held until released.
 type lister struct {
 	mu        sync.Mutex
-	names     []string
+	models    []llm.ModelInfo
 	err       error
 	hold      chan struct{} // when set, Models waits for it or for cancellation
 	calls     int
@@ -41,18 +41,24 @@ type lister struct {
 	cancelled chan struct{}
 }
 
+// newLister creates a test provider for the supplied model IDs.
 func newLister(names ...string) *lister {
-	return &lister{names: names, cancelled: make(chan struct{}, 4)}
+	models := make([]llm.ModelInfo, 0, len(names))
+	for _, name := range names {
+		models = append(models, llm.ModelInfo{ID: name})
+	}
+	return &lister{models: models, cancelled: make(chan struct{}, 4)}
 }
 
 func (l *lister) Stream(context.Context, llm.Request) (<-chan llm.Event, error) {
 	return nil, errors.New("not used")
 }
 
-func (l *lister) Models(ctx context.Context) ([]string, error) {
+// Models returns the configured model list after any test-controlled wait.
+func (l *lister) Models(ctx context.Context) ([]llm.ModelInfo, error) {
 	l.mu.Lock()
 	l.calls++
-	hold, names, err := l.hold, l.names, l.err
+	hold, models, err := l.hold, l.models, l.err
 	l.mu.Unlock()
 	if hold != nil {
 		select {
@@ -62,7 +68,7 @@ func (l *lister) Models(ctx context.Context) ([]string, error) {
 			return nil, ctx.Err()
 		}
 	}
-	return names, err
+	return models, err
 }
 
 // settingsWorld is a window on the Settings page with the assistant pointed at
@@ -454,6 +460,21 @@ func TestAIProviderFormValidates(t *testing.T) {
 	for range "ftp://host" {
 		state.EditorFor(hitAISetFormURL).DeleteBackward()
 	}
+	world.typeInto(t, hitAISetFormProxy, "ftp://proxy")
+	state.Click(hitAISetFormSubmit)
+	if state.ai.cfg.formErr != m.ErrFormProxyURL {
+		t.Fatalf("bad proxy: err=%q", state.ai.cfg.formErr)
+	}
+	if state.ai.cfg.formFocus != aiFormFocusProxy {
+		t.Fatalf("bad proxy focused %d, want the proxy field", state.ai.cfg.formFocus)
+	}
+	canvas, texts = world.paint()
+	if got := canvas.FocusRequest(); got != hitAISetFormProxy {
+		t.Fatalf("bad proxy requested focus %v, want the proxy field", got)
+	}
+	for range "ftp://proxy" {
+		state.EditorFor(hitAISetFormProxy).DeleteBackward()
+	}
 	state.Click(hitAISetFormSubmit)
 	if state.ai.cfg.formErr != m.ErrFormKey {
 		t.Fatalf("official endpoint without key: err=%q", state.ai.cfg.formErr)
@@ -526,35 +547,69 @@ func TestAIProviderFormModelsURL(t *testing.T) {
 	state.Click(hitAISetFormCancel)
 }
 
-func TestAIEditKeepsTheOldKeyUnlessReplaced(t *testing.T) {
+func TestAIEditShowsTheSavedKeyAndSavesWhatTheFieldHolds(t *testing.T) {
 	world := newSettingsWorld(t, newLister())
 	state := world.state
-	provider := world.addOpenAI(t, "Work", "", testSecretKey)
+	provider := world.addOpenAI(t, "Work", "https://api.example.com/v1", testSecretKey)
 
 	state.Click(hitAISetProviderEdit.At(0))
-	if state.ai.cfg.editID != provider.ID || !state.ai.cfg.hadKey || state.ai.cfg.apiKey.String() != "" {
-		t.Fatalf("edit form: id=%q hadKey=%v key=%q", state.ai.cfg.editID, state.ai.cfg.hadKey, state.ai.cfg.apiKey.String())
+	if state.ai.cfg.editID != provider.ID || !state.ai.cfg.hadKey || !state.ai.cfg.keySaved || state.ai.cfg.apiKey.String() != testSecretKey {
+		t.Fatalf("edit form: id=%q hadKey=%v keySaved=%v key=%q", state.ai.cfg.editID, state.ai.cfg.hadKey, state.ai.cfg.keySaved, state.ai.cfg.apiKey.String())
 	}
 	if state.ai.cfg.name.String() != "Work" {
 		t.Fatalf("the name field holds %q", state.ai.cfg.name.String())
 	}
-	_, texts := world.paint()
-	if !contains(texts, state.messages.AISettings.FormKeySaved) {
-		t.Fatalf("the saved-key hint is missing: %v", texts)
+	canvas, texts := world.paint()
+	if contains(texts, state.messages.AISettings.FormKeySaved) {
+		t.Fatalf("the saved-key hint is painted while the key is in the field: %v", texts)
 	}
 	for _, text := range texts {
 		if strings.Contains(text, testSecretKey) {
-			t.Fatalf("the saved key is painted in the edit dialog: %q", text)
+			t.Fatalf("the saved key is painted before its eye button is pressed: %q", text)
 		}
 	}
+
+	// The field's eye button shows the saved key, so it can be copied.
+	eye, ok := hitByLabel(canvas, state.messages.ShowSecret)
+	if !ok {
+		t.Fatalf("the key field has no eye button: %v", texts)
+	}
+	// The runtime paints an action's press as the pass that delivers its click.
+	var pressed gfx.Canvas
+	pressed.BeginEventPass(eye.ID, gfx.ClickInfo{})
+	state.Paint(&pressed, gfx.Size{Width: 1400, Height: 3200})
+	pressed.EndEventPass()
+	if !state.ai.cfg.formKeyShown {
+		t.Fatal("the eye button did not show the saved key")
+	}
+	if _, texts = world.paint(); !contains(texts, testSecretKey) {
+		t.Fatalf("the shown key is not painted: %v", texts)
+	}
 	world.typeInto(t, hitAISetFormName, " B")
-	clickSettingsChoice(t, state, state.messages.AISettings.ProviderKindClaude)
 	state.Click(hitAISetFormSubmit)
 	got := state.ai.providers[0]
-	if got.ID != provider.ID || got.Name != "Work B" || got.Kind != store.KindAnthropic || state.aiKeyOf(got) != testSecretKey {
-		t.Fatalf("after editing with the key left empty: %#v", got)
+	if got.ID != provider.ID || got.Name != "Work B" || state.aiKeyOf(got) != testSecretKey {
+		t.Fatalf("after editing with the key untouched: %#v", got)
 	}
 
+	// Emptying the field removes the key: the form saves what it shows.
+	state.Click(hitAISetProviderEdit.At(0))
+	if state.ai.cfg.apiKey.String() != testSecretKey {
+		t.Fatalf("the reopened form holds %q", state.ai.cfg.apiKey.String())
+	}
+	editor := state.EditorFor(hitAISetFormKey)
+	for editor.RuneCount() > 0 {
+		editor.DeleteBackward()
+	}
+	state.Click(hitAISetFormSubmit)
+	if got := state.ai.providers[0]; got.HasKey || state.aiKeyOf(got) != "" {
+		t.Fatalf("after clearing the key: %#v, key %q", got, state.aiKeyOf(got))
+	}
+	if _, found, err := state.secrets.vault.Get(aiKeySecretName(provider.ID)); err != nil || found {
+		t.Fatalf("the cleared key is still in the vault: found=%v err=%v", found, err)
+	}
+
+	// A key typed over the saved one replaces it.
 	state.Click(hitAISetProviderEdit.At(0))
 	world.typeInto(t, hitAISetFormKey, "sk-new-key-9999")
 	state.Click(hitAISetFormSubmit)
@@ -638,7 +693,7 @@ func TestAIFetchModelsListsThemAndKeepsChoices(t *testing.T) {
 	state.Click(hitAISetModelSwitch.At(0)) // gpt-a
 	state.Click(hitAISetModelUse.At(1))
 	fake.mu.Lock()
-	fake.hold, fake.names = nil, []string{"gpt-b", "gpt-c"}
+	fake.hold, fake.models = nil, []llm.ModelInfo{{ID: "gpt-b"}, {ID: "gpt-c"}}
 	fake.mu.Unlock()
 	state.Click(hitAISetFetchModels)
 	pumpSettings(t, state, "the second fetch", func() bool { return state.ai.cfg.fetch == nil })
@@ -878,7 +933,7 @@ func TestAIBehaviourChoicesPersistAndSurviveANewWindow(t *testing.T) {
 			t.Errorf("%s = %q, want %q", key, got, want)
 		}
 	}
-	want := aiSettings{autoUpTo: risk.High, maxSteps: 50, contextLines: 120, maxTextBytes: 8 << 20, redact: false, keepHistory: false, mcpMode: gate.ModeObserve, agentMode: gate.ModeObserve}
+	want := aiSettings{autoUpTo: risk.High, maxSteps: 50, maxTargets: defaultAITargetLimit, contextLines: 120, maxTextBytes: 8 << 20, redact: false, keepHistory: false, mcpMode: gate.ModeObserve, agentMode: gate.ModeObserve}
 	if state.ai.settings != want {
 		t.Fatalf("settings = %+v, want %+v", state.ai.settings, want)
 	}
@@ -903,7 +958,7 @@ func TestAIBehaviourChoicesPersistAndSurviveANewWindow(t *testing.T) {
 	clickSettingsChoice(t, again, "4 MiB")
 	again.Click(hitAISetRedact)
 	again.Click(hitAISetHistory)
-	if got, want := again.ai.settings, (aiSettings{autoUpTo: risk.Low, maxSteps: 12, contextLines: 0, maxTextBytes: attach.MaxTextBytes, redact: true, keepHistory: true, mcpMode: gate.ModeObserve, agentMode: gate.ModeObserve}); got != want {
+	if got, want := again.ai.settings, (aiSettings{autoUpTo: risk.Low, maxSteps: 12, maxTargets: defaultAITargetLimit, contextLines: 0, maxTextBytes: attach.MaxTextBytes, redact: true, keepHistory: true, mcpMode: gate.ModeObserve, agentMode: gate.ModeObserve}); got != want {
 		t.Fatalf("settings = %+v, want %+v", got, want)
 	}
 }
@@ -1444,6 +1499,39 @@ func TestAIStepsFieldKeepsItsRestrictionAfterAnEdit(t *testing.T) {
 	state.Key(gfx.KeyEvent{Target: hitAISetStepsValue, Key: gfx.KeyEnter})
 	if got := state.ai.settings.maxSteps; got != 123 {
 		t.Fatalf("typed 123 steps = %d", got)
+	}
+}
+
+func TestMCPPortSettingAcceptsFixedAndAutomaticModes(t *testing.T) {
+	world := newSettingsWorld(t, newLister())
+	state := world.state
+	state.selectSettingsCategory(settingsMCP)
+
+	state.Click(hitAISetMCPPort)
+	world.typeInto(t, hitAISetMCPPort, "45678")
+	state.Key(gfx.KeyEvent{Target: hitAISetMCPPort, Key: gfx.KeyEnter})
+	if got := state.ai.settings.mcpPort; got != 45678 || settingValue(t, world.db(t), "ai.mcp.fixed_port") != "45678" {
+		t.Fatalf("fixed MCP port = %d, stored %q", got, settingValue(t, world.db(t), "ai.mcp.fixed_port"))
+	}
+
+	state.Click(hitAISetMCPPort)
+	world.typeInto(t, hitAISetMCPPort, "65536")
+	state.Key(gfx.KeyEvent{Target: hitAISetMCPPort, Key: gfx.KeyEnter})
+	if state.ai.settings.mcpPort != 45678 || state.ai.cfg.notice != state.messages.AISettings.MCPPortInvalid {
+		t.Fatalf("invalid port changed the setting or was not reported: port=%d notice=%q", state.ai.settings.mcpPort, state.ai.cfg.notice)
+	}
+
+	state.Click(hitAISetMCPPort)
+	editor := state.EditorFor(hitAISetMCPPort)
+	if editor == nil {
+		t.Fatal("the MCP port field has no editor")
+	}
+	for editor.RuneCount() > 0 {
+		editor.DeleteBackward()
+	}
+	state.Key(gfx.KeyEvent{Target: hitAISetMCPPort, Key: gfx.KeyEnter})
+	if state.ai.settings.mcpPort != 0 || settingValue(t, world.db(t), "ai.mcp.fixed_port") != "" {
+		t.Fatalf("clearing the MCP port did not restore automatic selection: port=%d stored=%q", state.ai.settings.mcpPort, settingValue(t, world.db(t), "ai.mcp.fixed_port"))
 	}
 }
 

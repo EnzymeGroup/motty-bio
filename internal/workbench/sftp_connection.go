@@ -18,6 +18,14 @@ type filesTransport struct {
 	conn Connection
 }
 
+// A desktop drop may ask for files after the panel closes or reconnects.
+// Bind its opener to this transport, which can switch to a dedicated connection.
+func (view *sftpView) attachFilesTransport(connection Connection, mode transferMode) {
+	transport := &filesTransport{conn: connection}
+	view.transport = transport
+	view.openFiles = func() (sftpclient.Remote, error) { return openRemoteFiles(transport.connection(), mode) }
+}
+
 func (transport *filesTransport) connection() Connection {
 	transport.mu.Lock()
 	defer transport.mu.Unlock()
@@ -54,6 +62,9 @@ type sftpDedicated struct {
 // startFileConnection dials the connection a file panel uses in place of its
 // session's transport. path is what to list once it is up.
 func (state *State) startFileConnection(session *Session, view *sftpView, path string) {
+	if state.appAccessBlocked() {
+		return
+	}
 	host := session.host
 	dedicated := &sftpDedicated{path: path}
 	dedicated.session = Session{
@@ -90,12 +101,25 @@ func (state *State) startFileConnection(session *Session, view *sftpView, path s
 	state.options.Invalidate()
 }
 
-// separateFileConnection takes over a file worker error that says the session's
-// transport refused a session channel. It starts the panel's own connection and
+// needsSeparateFileConnection reports a file worker error that a connection of
+// the panel's own can get around: the server refused a session channel on the
+// terminal's transport, or accepted one but wrote text on it before the
+// protocol began, as servers do whose session setup prints to every session of
+// a connection that already has a shell. The second only counts while the panel
+// is starting; a transfer already under way is never started over.
+func needsSeparateFileConnection(result sftpclient.Result) bool {
+	if sshconn.IsChannelRefused(result.Err) {
+		return true
+	}
+	return result.Operation == sftpclient.OperationList && sftpclient.IsChannelNoise(result.Err)
+}
+
+// separateFileConnection takes over a file worker error that a connection of the
+// panel's own can get around (see needsSeparateFileConnection). It starts the panel's own connection and
 // reports that the error was handled; the listing is asked for again once that
 // connection is up.
 func (state *State) separateFileConnection(session *Session, view *sftpView, result sftpclient.Result) bool {
-	if view.dedicated != nil || view.transport == nil || !sshconn.IsChannelRefused(result.Err) {
+	if view.dedicated != nil || view.transport == nil || !needsSeparateFileConnection(result) {
 		return false
 	}
 	path := view.path
@@ -125,7 +149,7 @@ func (state *State) pumpFileConnection(session *Session, view *sftpView) {
 	if hidden.version == status.Version && hidden.phase == status.Phase {
 		return
 	}
-	hidden.version, hidden.phase, hidden.attempt = status.Version, status.Phase, status.Attempt
+	hidden.version, hidden.phase, hidden.attempt, hidden.round = status.Version, status.Phase, status.Attempt, status.Round
 	hidden.hostKey, hidden.questions, hidden.identity = status.HostKey, status.Questions, status.IdentityPath
 	hidden.role, hidden.err = status.EndpointRole, status.Err
 	if status.Endpoint.Host != "" {

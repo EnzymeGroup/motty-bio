@@ -12,6 +12,7 @@ type settingsCategory uint8
 
 const (
 	settingsGeneral settingsCategory = iota
+	settingsAppearance
 	settingsTerminal
 	settingsConnection
 	settingsFiles
@@ -33,10 +34,24 @@ var hitSettingsCategoryList = tree.Sub(settingsNavHits, tree.Name("settings-cate
 // hitSettingsPageScroll and hitSettingsNavScroll name the two scrolling areas
 // to the canvas's transitions: the wheel writes their targets, and the
 // declaration asks what to lay out on the way there. Neither is a pointer
-// target.
+// target; the page's viewport names itself below.
 var (
 	hitSettingsPageScroll = tree.ID(settingsNavHits, "settings-page-scroll")
 	hitSettingsNavScroll  = tree.ID(settingsNavHits, "settings-nav-scroll")
+)
+
+// hitSettingsViewport is the page's scroll viewport as a region: a press on the
+// page's empty room gives it the keyboard, and the arrows and Home/End then page
+// it, as the host form's body does. It is no Tab stop: the page keys work from
+// any control of the page, and a region that draws no focus ring would be an
+// invisible stop in the ring.
+var hitSettingsViewport = tree.ID(settingsHits, "viewport")
+
+// hitSettingsPageBar and hitSettingsNavBar name the bars of the two scrolling
+// areas, so a handler or a test watches the one it means.
+var (
+	hitSettingsPageBar = tree.ID(settingsHits, "page-bar")
+	hitSettingsNavBar  = tree.ID(settingsHits, "nav-bar")
 )
 
 const settingsNavWidthMax = float32(208)
@@ -50,6 +65,8 @@ const (
 
 func (category settingsCategory) icon() uint8 {
 	switch category {
+	case settingsAppearance:
+		return iconSun
 	case settingsTerminal:
 		return iconTerminal
 	case settingsConnection:
@@ -76,6 +93,8 @@ func (category settingsCategory) icon() uint8 {
 func (state *State) settingsCategoryName(category settingsCategory) string {
 	m := state.messages.Tools
 	switch category {
+	case settingsAppearance:
+		return m.CatAppearance
 	case settingsTerminal:
 		return m.CatTerminal
 	case settingsConnection:
@@ -100,14 +119,19 @@ func (state *State) settingsCategoryName(category settingsCategory) string {
 
 // openSettingsCategory opens settings on a category at its top. An open tab keeps
 // its scroll, and selecting the category it already shows changes nothing, so
-// the top is set here rather than left to either of them.
+// the top is set here rather than left to either of them. Opening a category
+// from elsewhere in the application leaves a search behind.
 func (state *State) openSettingsCategory(category settingsCategory) {
 	state.openSettings()
+	state.clearSettingsSearch()
 	state.selectSettingsCategory(category)
 	state.settingsScroll = 0
 }
 
 func (state *State) selectSettingsCategory(category settingsCategory) bool {
+	if category == settingsSecurity && state.settingsCategory != category && state.appProtection != nil {
+		state.appProtection.supportChecked = false
+	}
 	if category >= settingsCategoryCount {
 		return false
 	}
@@ -132,8 +156,9 @@ func (state *State) selectSettingsCategory(category settingsCategory) bool {
 // nav declares the category list: the page's title, the search box and one entry
 // per category, in a column of the given width. The entries live in a scroll of
 // their own: with enough categories the list is taller than the window, and it
-// must stay usable however short the window is.
-func (page *settingsPage) nav(width float32, searching bool) {
+// must stay usable however short the window is. While a query is up the same
+// scroll holds the matches instead of the categories.
+func (page *settingsPage) nav(width float32) {
 	state, c := page.state, page.c
 	view := &state.settings
 	pal, m := state.pal, state.messages
@@ -143,13 +168,47 @@ func (page *settingsPage) nav(width float32, searching bool) {
 			view.searchField.Bind(&view.search)
 			view.searchBound = true
 		}
-		ui.TextFieldID(c, hitSettingsSearch, &view.searchField, m.Tools.SearchPlaceholder, m.Tools.SearchPlaceholder).
-			Icon(lucideIcons[iconSearch]).Height(38).MarginSides(0, 12, 12, 12).Shrink(0)
-		page.navList = ui.ScrollAt(c, view.navShown).FillWidth().Grow(1).Basis(0)
+		if view.searchKey == nil {
+			view.searchKey = func(event gfx.KeyEvent) gfx.EventResult {
+				result, _ := state.settingsSearchKey(event)
+				return result
+			}
+		}
+		// The field takes the keys itself: a text field otherwise moves its own
+		// caret on Up and Down, and the list below would never see them.
+		field := ui.TextField(c, &view.searchField, m.Tools.SearchPlaceholder, m.Tools.SearchPlaceholder, ui.WithID(hitSettingsSearch)).
+			Icon(lucideIcons[iconSearch]).Height(38).MarginSides(0, 12, 12, 12).Shrink(0).
+			OnKey(view.searchKey)
+		if view.search.RuneCount() > 0 {
+			field = field.Action(lucideIcons[iconClose], m.SearchClear)
+			if field.ActionClicked() {
+				state.clearSettingsSearch()
+			}
+		}
+		// The box may have changed the results above; the list is declared after
+		// it so the scroll can be clamped and laid out against what it holds now.
+		searching := state.settingsSearching()
+		navMax := max(view.navContent-view.navView, 0)
+		if clamped := min(max(view.navScroll, 0), navMax); clamped != view.navScroll {
+			view.navScroll = clamped
+			view.navMotion = gfx.Motion{}
+		}
+		navShown := view.navScroll
+		if canvas := c.Canvas(); canvas != nil {
+			navShown = canvas.Animate(hitSettingsNavScroll, 0, view.navScroll, view.navMotion)
+		}
+		view.navShown = min(navShown, navMax)
+		page.navList = ui.ScrollAt(c, view.navShown).FillWidth().Grow(1).Basis(0).
+			Scrollbars().ScrollbarSize(catalogBarGutter).
+			ScrollbarIDs(hitSettingsNavBar, gfx.ID{}).ScrollbarLabels(m.SettingsTitle, "")
 		page.navList.Children(func() {
+			if searching {
+				state.paintSettingsSearchResults(page)
+				return
+			}
 			ui.Column(c).Gap(settingsNavEntryGap).MarginSides(0, 0, 8, 0).Shrink(0).Children(func() {
 				for category := settingsCategory(0); category < settingsCategoryCount; category++ {
-					page.navEntry(hitSettingsCategoryList.At(int(category)), category.icon(), state.settingsCategoryName(category), !searching && category == state.settingsCategory)
+					page.navEntry(hitSettingsCategoryList.At(int(category)), category.icon(), state.settingsCategoryName(category), category == state.settingsCategory)
 				}
 			})
 		})
@@ -157,8 +216,12 @@ func (page *settingsPage) nav(width float32, searching bool) {
 }
 
 // revealSettingsCategory moves the category list so the chosen category is in
-// view, using the room the list had when it was last painted.
+// view, using the room the list had when it was last painted. The list holds
+// search results instead while a query is up, so there is nothing to reveal.
 func (state *State) revealSettingsCategory() {
+	if state.settingsSearching() {
+		return
+	}
 	view := &state.settings
 	view.navMotion = gfx.Motion{} // a reveal is a jump, not a wheel
 	if view.navView <= 0 {
@@ -192,7 +255,7 @@ func (page *settingsPage) navEntry(id gfx.ID, icon uint8, label string, active b
 	entry := ui.Row(c).Height(settingsNavEntryHeight).Shrink(0).MarginX(12).PadSides(0, 8, 0, 12).Gap(12).Items(ui.Center).Radius(radius.control).Background(background)
 	page.hitOn(entry, id, label, gfx.HitOptions{Role: gfx.RoleMenuItem, Selected: active})
 	entry.Children(func() {
-		ui.Icon(c, lucideIcons[icon]).IconTransform(page.state.iconMotion(page.canvas(), id, icon)).Color(foreground)
+		ui.Icon(c, lucideIcons[icon]).Color(foreground)
 		ui.Text(c, label).FontSize(metrics.FontSizeM).Weight(gfx.WeightMedium).Color(foreground).LineHeight(22).Grow(1).Ellipsis()
 	})
 }

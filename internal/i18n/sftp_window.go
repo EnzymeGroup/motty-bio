@@ -17,15 +17,16 @@ type SFTPWindowMessages struct {
 	BookmarkInvalid, BookmarkLimit                                                                          string
 	ConnectingFmt                                                                                           string
 	Authenticate, AuthenticationHint                                                                        string
-	DropUploadHint, DropDownloadHint, DropCopyHint                                                          string
+	DropUploadHint, DropDownloadHint, DropCopyHint, DropMoveHint                                            string
 	QueueRejectedFmt                                                                                        string
 	Open, Title, Local, Remote, Path, Name, Size, Modified                                                  string
-	Upload, Download, DragHint, DropUpload, DropDownload                                                    string
-	SelectedFmt, CopyPath, CopyFiles, PasteFiles                                                            string
+	Upload, Download, DragHint, DragOutFailed, DropUpload, DropDownload                                     string
+	SelectedFmt, CopyName, CopyPath, CopyCurrentPath, CopyFiles, CutFiles, PasteFiles                       string
 	CalculatingSize, FolderSizeIncompleteFmt, FolderSizePartialFmt                                          string
 	CalculateDirectorySize                                                                                  string
 	PropertiesTitle, PropertiesName, PropertiesPath, PropertiesType, PropertiesSize, PropertiesModified     string
 	PropertiesPermissions, PropertiesOwner, PropertiesGroup, PropertiesLinkTarget                           string
 	PropertiesFolder, PropertiesFile, PropertiesSymlink, PropertiesOther, PropertiesUnknown                 string
+	PropertiesItems, PropertiesTotalSize, PropertiesItemsFmt                                                string
 	CloseTitle, CloseDescription, CloseTabDescription, CloseTransfers, Disconnected                         string
 }

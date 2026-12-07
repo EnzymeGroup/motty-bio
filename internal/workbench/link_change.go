@@ -2,17 +2,10 @@ package workbench
 
 import (
 	"context"
-	"time"
 
 	"motty/internal/linkwatch"
 	"motty/internal/sshconn"
 )
-
-// linkVerifyTimeout bounds how long a connection may take to answer after the
-// machine's network path changed. It is shorter than a keepalive interval: the
-// question is asked because something already happened, so a slow answer is
-// itself the answer.
-const linkVerifyTimeout = 3 * time.Second
 
 // verifier is a connection that can be asked, once, whether its transport still
 // works. Only a real SSH connection can: a local shell, a serial line and a test
@@ -37,10 +30,11 @@ func (state *State) linkWatchNeeded() bool {
 		if session.isLocal() {
 			continue
 		}
-		if session.host.mosh() {
-			// The mosh client owns its UDP path: it keeps the session through
-			// an address change and retries by itself. Nothing here can verify
-			// or revive it, and a 2-second poll would be pure idle work.
+		if session.host.bootTerminal() {
+			// The mosh and Eternal Terminal clients own their connections: they
+			// keep the session through an address change and retry by
+			// themselves. Nothing here can verify or revive them, and a
+			// 2-second poll would be pure idle work.
 			continue
 		}
 		if session.reconnectPending || session.reconnectExhausted {
@@ -53,6 +47,19 @@ func (state *State) linkWatchNeeded() bool {
 			continue
 		}
 		return true
+	}
+	for _, tunnel := range state.forwardTunnels {
+		if tunnel.closed {
+			continue
+		}
+		if tunnel.retryPending {
+			return true
+		}
+		if tunnel.session.conn != nil &&
+			tunnel.session.phase != sshconn.PhaseFailed &&
+			tunnel.session.phase != sshconn.PhaseClosed {
+			return true
+		}
 	}
 	return false
 }
@@ -88,14 +95,12 @@ func (state *State) stopNetworkWatch() {
 // records the change and wakes the window; sessions are touched from Wake, on
 // the window's own thread.
 func (state *State) linkChanged(change linkwatch.Change) {
-	if state.closed {
+	if state.closed || state.callbacksClosed.Load() {
 		return
 	}
 	state.linkUp.Store(change.Up)
 	state.linkPending.Store(true)
-	if invalidate := state.options.Invalidate; invalidate != nil {
-		invalidate()
-	}
+	state.postWake()
 }
 
 // applyLinkChange acts on the change Wake found. Every established connection is
@@ -113,6 +118,11 @@ func (state *State) applyLinkChange() {
 	for index := range state.sessions {
 		state.verifyLink(&state.sessions[index])
 	}
+	for _, tunnel := range state.forwardTunnels {
+		if !tunnel.closed {
+			state.verifyLink(&tunnel.session)
+		}
+	}
 }
 
 // verifyLink asks one session's connection whether it survived the change. The
@@ -128,10 +138,14 @@ func (state *State) verifyLink(session *Session) {
 	}
 	notify := state.notifyFor(session)
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), linkVerifyTimeout)
-		defer cancel()
-		if err := conn.Verify(ctx); err != nil {
+		// Verify owns the bound. It measures how long the transport has been
+		// silent, not how long the check has taken, so a transfer that keeps
+		// bytes arriving is not mistaken for a lost link.
+		if err := conn.Verify(context.Background()); err != nil {
 			notify()
+			if state.options.Post != nil {
+				state.postWake()
+			}
 		}
 	}()
 }
@@ -144,6 +158,7 @@ func (state *State) verifyLink(session *Session) {
 // so it is bounded by how often the network path changes: each change buys one
 // policy's worth of attempts, never a loop.
 func (state *State) restartReconnects() {
+	now := state.now()
 	for index := range state.sessions {
 		session := &state.sessions[index]
 		pending := session.reconnectPending
@@ -154,11 +169,22 @@ func (state *State) restartReconnects() {
 		session.reconnectExhausted = false
 		session.reconnectText = ""
 		if pending {
-			session.reconnectDue = state.now()
+			session.reconnectDue = now
 			continue
 		}
-		if state.connectionReconnect != reconnectOff {
-			state.queueReconnect(session)
+		if state.connectionReconnect != reconnectOff && state.queueReconnect(session) {
+			state.reviveSessionForwards(session.ID)
 		}
+	}
+	for _, tunnel := range state.forwardTunnels {
+		if tunnel.closed || !tunnel.retryPending {
+			continue
+		}
+		tunnel.retryAttempt = 0
+		if tunnel.retryStop != nil {
+			tunnel.retryStop()
+			tunnel.retryStop = nil
+		}
+		tunnel.retryDue = now
 	}
 }

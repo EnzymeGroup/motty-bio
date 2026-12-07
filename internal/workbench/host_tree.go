@@ -61,6 +61,12 @@ type hostCatalogList struct {
 	// rowWidth is the width the Tree gives each row, as the declaration worked
 	// it out from the bar's reserved strip; the row content is laid out to it.
 	rowWidth float32
+	// showNotes says the rows reserve a notes column: the catalog has notes to
+	// show, the field is on, and this frame's width leaves the other columns
+	// their room. notesAvailable is the catalog half of that answer, kept for
+	// the row declaration.
+	showNotes      bool
+	notesAvailable bool
 	// drawers are reused row painters, one per row the Tree declares in a
 	// paint. They carry their own row index, so the Draw of each row reads the
 	// right row after the whole tree has been declared.
@@ -104,20 +110,27 @@ func (state *State) hostListFns() *hostCatalogList {
 	list.tree.Key = list.key
 	list.tree.CanDrop = list.canDrop
 	list.tree.Indent = hostTreeIndent
+	list.tree.Glide = rowGlideMotion
 	return list
 }
 
-// hostListKey names a visible row of the hosts tree by its place in the model,
-// so the Tree keeps a row's focus as rows above it open and close. Groups are
+// hostListKey names a visible row of the hosts tree: a host by its ID and a
+// group by its place in the model, so the Tree keeps a row's focus, and glides
+// it to its new place, as rows above it open, close, move or go away. Groups are
 // odd and hosts even: the two ranges never meet, and the key says which kind a
-// row is when a pointer event names it.
+// row is when a pointer event names it. A key is below 2^31, so a host ID is
+// kept to its low 30 bits.
 func (state *State) hostListKey(i int) int {
 	entry := state.hostTreeRows[i]
 	if entry.Kind == hostTreeGroup {
 		return 2*entry.GroupIndex + 1
 	}
-	return 2 * entry.HostIndex
+	return hostListHostKey(state.hosts[entry.HostIndex].ID)
 }
+
+func hostListHostKey(id uint32) int { return 2 * int(id&hostListKeyMask) }
+
+const hostListKeyMask = 1<<30 - 1
 
 // hostListNode describes row i for the Tree. Each row carries its own height:
 // group rows are compact and host rows full, and the list measures each of them
@@ -128,7 +141,7 @@ func (state *State) hostListNode(i int) ui.TreeNode {
 		group := state.hostGroups[entry.GroupIndex]
 		return ui.TreeNode{
 			Depth: int(entry.Depth), Branch: true, Height: hostGroupRowHeight,
-			Expanded: group.Expanded || strings.TrimSpace(state.visibleQuery) != "",
+			Expanded: state.hostSearchGroups.expanded(group),
 		}
 	}
 	host := state.hosts[entry.HostIndex]
@@ -279,9 +292,10 @@ func (state *State) hostListRowFromHit(id gfx.ID) (hostTreeRow, bool) {
 		}
 		return hostTreeRow{}, false
 	}
-	index := key / 2
-	if index >= 0 && index < len(state.hosts) {
-		return hostTreeRow{Kind: hostTreeHost, GroupIndex: -1, HostIndex: index}, true
+	for index := range state.hosts {
+		if hostListHostKey(state.hosts[index].ID) == key {
+			return hostTreeRow{Kind: hostTreeHost, GroupIndex: -1, HostIndex: index}, true
+		}
 	}
 	return hostTreeRow{}, false
 }
@@ -459,6 +473,8 @@ func (state *State) declareHostsWorkspace(c ui.C) {
 	right := width - room.X - list.rowWidth
 	state.applyHostListScroll(c.Canvas(), content)
 	list.tree.RowHeight = hostRowHeight
+	list.notesAvailable = state.hostNotesColumnVisible()
+	list.showNotes = state.hostListNotesColumn()
 	// The rows are not draggable while they are being sorted by hand: the sort
 	// overlay owns the pointer then.
 	if state.hostSort.enabled {
@@ -480,6 +496,23 @@ func (state *State) declareHostsWorkspace(c ui.C) {
 	list.scrollLive = true
 	state.hostListChanges(c, list)
 	state.declareHostsToolbar(c, width, state.chrome.headerPlan)
+}
+
+// hostListNotesColumn reports whether this frame's rows reserve a notes column:
+// the catalog has notes, and the deepest visible row still leaves the other
+// columns their least widths. Deciding it for the whole list keeps every row's
+// columns in the same place, including rows nested in groups.
+func (state *State) hostListNotesColumn() bool {
+	if !state.hostNotesColumnVisible() || !state.hostFields.notesVisible() {
+		return false
+	}
+	indent := float32(0)
+	for _, entry := range state.hostTreeRows {
+		if entry.Kind == hostTreeHost {
+			indent = max(indent, float32(entry.Depth)*hostTreeIndent)
+		}
+	}
+	return hostRowColumnsFor(state.hostList.rowWidth, indent, state.hostFields, true).showNotes
 }
 
 // drawHostSortUnder starts the reorder overlay in the Tree's room, and
@@ -506,9 +539,29 @@ func (state *State) beginHostsPaint() {
 // and border. declareShell lays the slot out from the same state; the size here
 // only decides the header's rows and the bar's strip.
 func (state *State) hostsWorkspaceSize() (width, height float32) {
-	width = state.viewport.Width - state.toolbarDockSideReserveFor(true, false) - navigationWidth - state.chrome.shellCardRight - 2*workspaceBorder
-	height = state.viewport.Height - windowBarHeight - state.toolbarDockBottomReserve(false) - sectionCardMargin - 2*workspaceBorder
+	width = state.viewport.Width - state.toolbarDockSideReserveFor(true, false) - state.sectionCardLeft() - state.chrome.shellCardAssistant - state.chrome.shellCardRight - 2*workspaceBorder
+	height = state.viewport.Height - windowBarHeight - state.toolbarDockBottomReserve(false) - state.sectionCardBottom() - 2*workspaceBorder
 	return max(width, 0), max(height, 0)
+}
+
+// hostListRowAtOffset names the row whose top the given offset has reached, or
+// -1 when the list is at its top or past its end.
+func (state *State) hostListRowAtOffset(offset float32) int {
+	if offset <= 0 {
+		return -1
+	}
+	top := float32(0)
+	for index, entry := range state.hostTreeRows {
+		height := float32(hostRowHeight)
+		if entry.Kind == hostTreeGroup {
+			height = hostGroupRowHeight
+		}
+		if top+height > offset {
+			return index
+		}
+		top += height
+	}
+	return -1
 }
 
 // applyHostListScroll applies an offset another part of the page asked for, and
@@ -518,6 +571,15 @@ func (state *State) applyHostListScroll(canvas *gfx.Canvas, content float32) {
 	list := &state.hostList
 	live := list.pendingLive
 	list.pendingLive = false
+	// The scroll state lives with the area, and an area another page declared in
+	// the meantime comes back at its top. The reader's offset is still in
+	// state.hostsScroll, so ask the Tree for the row it reached: the request is
+	// kept on the Tree, which places the rows at that row before they are laid out.
+	if state.hostsScroll > 0 && (list.scroll == nil || list.scroll.Content <= 0) {
+		if row := state.hostListRowAtOffset(state.hostsScroll); row >= 0 {
+			list.tree.ScrollTo(row, ui.ListStart)
+		}
+	}
 	if live && list.scroll != nil && state.hostsScroll != list.applied {
 		list.scroll.ScrollTo(state.hostsScroll)
 	}

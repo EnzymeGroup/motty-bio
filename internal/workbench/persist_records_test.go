@@ -18,17 +18,23 @@ import (
 // other, so each must be named here or in the record tables.
 func TestEverySavedStateFieldIsSharedOrKeptOnThisDevice(t *testing.T) {
 	ownDevice := map[string]bool{
-		"notes_view": true, "note_sidebars": true, "recent_connect_sort": true, "recent_connections": true,
+		"application_theme": true,
+		"notes_view":        true, "note_sidebars": true, "recent_connect_sort": true, "recent_connections": true,
 		"monitor_panels": true, "monitor_active": true,
-		"language": true, "theme": true, "icon_color": true, "network_proxy": true, "terminal_font_size": true, "text_scale": true, "interface_text_size": true, "interface_font": true, "interface_font_main_weight": true, "interface_font_bold_weight": true, "terminal_font_face": true, "terminal_font_family": true, "terminal_font_main_weight": true, "terminal_font_bold_weight": true, "terminal_font_fallbacks": true,
+		"language": true, "theme": true, "corners": true, "terminal_transparency": true, "d3d11_low_memory_uploads": true, "icon_color": true, "network_proxy": true, "terminal_font_size": true, "text_scale": true, "interface_text_size": true, "interface_font": true, "interface_font_main_weight": true, "interface_font_bold_weight": true, "terminal_font_face": true, "terminal_font_family": true, "terminal_font_main_weight": true, "terminal_font_bold_weight": true, "terminal_font_fallbacks": true,
 		"restore_connect": true, "share_connections": true, "update_check": true, "close_action": true, "keep_windows_on_exit": true, "relaunch_action": true, "tray_hint_shown": true, "update_skipped": true, "ai_panel_width": true, "ai_composer_height": true,
+		// Whether the icon shows in this computer's notification area is its
+		// own choice, like the close action above.
+		"tray_icon_off": true,
 
 		// Which host an update is downloaded from depends on the network this
 		// computer is on, like its proxy: another device picks its own.
-		"update_source": true,
-		"ssh_browser":   true,
-
+		"update_source":    true,
+		"ssh_browser":      true,
 		"sftp_panel_width": true, "monitor_panel_width": true,
+		// The edge each side panel docks to and its height at the bottom are
+		// this window's layout, like the panel widths.
+		"panel_docks": true,
 		// Legacy mirrors remain local; the canonical values travel in toolbars.
 		"terminal_toolbar_position": true,
 		"terminal_toolbar_size":     true,
@@ -40,33 +46,56 @@ func TestEverySavedStateFieldIsSharedOrKeptOnThisDevice(t *testing.T) {
 		"host_view":                    true, "host_privacy": true, "host_privacy_show_name": true,
 		"host_privacy_show_address": true, "host_privacy_show_user": true,
 		// The host tree's width and whether it is open are this computer's own
-		// layout, like the file panel's width below. The session manager beside
-		// the terminals is the same kind of layout.
+		// layout, like the file panel's width below. The session manager and the
+		// terminal multiplexer panel beside the terminals are the same kind of
+		// layout.
 		"host_side_width": true, "host_tree_open": true,
 		"hosts_panel_open": true, "hosts_panel_width": true,
+		"mux_panel_open": true, "mux_panel_width": true, "mux_kind": true,
 		"background": true, "snippet_shortcuts": true,
 		"background_output_alerts": true,
-		"tab_orientation":          true, "vertical_tabs_auto_hide": true,
-		"tab_double_click":       true,
-		"tab_numbers":            true,
-		"vertical_tabs_grouping": true,
-		"workspace_layouts":      true,
-		"sftp_local_bookmarks":   true,
-		"sftp_columns":           true, "sftp_download_directory": true, "default_editor": true,
-		"sftp_window_order": true, "sftp_open_mode": true, "sftp_directory_tree": true, "custom_editor_path": true,
+		"tab_orientation":          true, "horizontal_tab_width": true, "vertical_tabs_auto_hide": true,
+
+		// Whether the fullscreen desktop's bar stays pinned, and the edge it is
+		// docked to, are this computer's own presentation choices, like the
+		// sidebar's auto-hide above.
+		"desktop_fullscreen_bar_auto_hide": true,
+		"desktop_fullscreen_bar_dock":      true,
+		"desktop_fullscreen_bar_x":         true,
+		"desktop_fullscreen_bar_y":         true,
+
+		"tab_double_click":        true,
+		"tab_numbers":             true,
+		"vertical_tabs_grouping":  true,
+		"vertical_tabs_width":     true,
+		"workspace_layouts":       true,
+		"sftp_local_bookmarks":    true,
+		"sftp_download_directory": true,
+		// Whether a terminal receive may be saved without asking is a trust
+		// choice about this machine's download folder; another device must
+		// make its own.
+		"terminal_receive_quiet": true,
+		"default_editor":         true, "custom_editor_path": true,
 		"sftp_transfer_filter":   true,
 		"forward_bind_addresses": true,
 		// Whether the new-tab picker lists its shells expanded is this
 		// computer's own picker layout, like the hidden shells below.
 		"local_shells_expanded": true,
 		"local_shell":           true, "local_start": true, "last_local_directory": true, "ssh_agent": true, "ssh_agent_path": true, "local_proxy_port": true, "terminal_cursor": true,
+		// Whether programs may change the cursor shape goes with the shape it
+		// would change, which is this computer's own look as well.
+		"terminal_cursor_program": true,
 		// The commands a computer's local shells type when they start name its own
 		// shells and set up its own locale, so another device keeps its own.
 		"local_startup_commands": true,
+		// Launch arguments name this computer's shell programs, like the
+		// startup commands above.
+		"local_shell_args": true,
 		// Whether the command bar shows, where it docks, which groups it filters
 		// and how it orders them are this computer's own layout, not a
 		// preference to sync.
 		"commands_shown": true, "commands_side": true, "commands_sort": true, "commands_hidden_groups": true, "commands_collapsed_groups": true, "commands_width": true,
+		"commands_rows": true, "commands_sidebar_left": true,
 		// The shells a computer hides from its pickers name this machine's own
 		// programs and distributions; another device hides its own.
 		"hidden_shells": true,
@@ -80,11 +109,17 @@ func TestEverySavedStateFieldIsSharedOrKeptOnThisDevice(t *testing.T) {
 		// Which navigation entries and cloud-sync categories this computer
 		// hides or excludes: restoreLocal applies both, and the sync scope test
 		// holds that one computer's selection never reaches another.
-		"hidden_nav": true, "sync_excluded": true,
+		"hidden_nav": true, "nav_order": true, "sync_excluded": true,
 		// The multi-line paste confirmation belongs to this computer. Its
 		// absence in a saved state means on, which a shared setting could not
 		// express when another device turns it back on.
 		"terminal_paste_confirm_off": true,
+		// The local-terminal-only interface is how this computer's window is
+		// laid out; another device keeps its own host management.
+		"terminal_only": true,
+		// Ligatures depend on the font this computer has installed, which is
+		// its own choice, like the font itself.
+		"terminal_ligatures_off": true,
 	}
 	entity := map[string]bool{}
 	for _, field := range entityFields {
@@ -108,7 +143,7 @@ func TestEverySavedStateFieldIsSharedOrKeptOnThisDevice(t *testing.T) {
 func richState() savedState {
 	return savedState{
 		Version: stateFileVersion, HostCatalogVersion: hostCatalogSchemaVersion, ShortcutVersion: shortcutSchemaVersion,
-		Language: "zh-CN", Theme: "dark", NetworkProxy: "system", TabOrientation: "vertical", VerticalTabsAutoHide: true, LocalShell: "/opt/local-shell/bin/shell", LocalStartupCommands: map[string]string{"/opt/local-shell/bin/shell": "export LANG=zh_CN.UTF-8"}, TerminalFontSize: 15, TerminalScrollback: 5000, TerminalPadding: "roomy", TerminalWordSeparators: "-/", HiddenHostTags: []string{"dev", "prod"},
+		Language: "zh-CN", Theme: "dark", NetworkProxy: "system", TabOrientation: "vertical", VerticalTabsAutoHide: true, FullscreenBarAutoHide: true, FullscreenBarDock: "free", FullscreenBarX: 0.25, FullscreenBarY: 0.75, LocalShell: "/opt/local-shell/bin/shell", LocalStartupCommands: map[string]string{"/opt/local-shell/bin/shell": "export LANG=zh_CN.UTF-8"}, TerminalFontSize: 15, TerminalScrollback: 5000, TerminalPadding: "roomy", TerminalWordSeparators: "-/", HiddenHostTags: []string{"dev", "prod"}, CustomHostTags: []string{"staging", "edge"},
 		RecentConnectSort: true, RecentConnections: map[string]time.Time{"host_b": time.Date(2026, 11, 3, 8, 0, 0, 0, time.UTC)},
 		SFTPParallel: 2, SFTPTerminalFollow: true, SFTPTransferFilter: 1, CommandHistory: true,
 		Hosts: []savedHost{
@@ -117,6 +152,7 @@ func richState() savedState {
 		},
 		HostGroups:           []savedHostGroup{{Name: "prod", Collapsed: true}, {Name: "dev"}},
 		Snippets:             []savedSnippet{{Name: "update", Command: "apt update"}, {Name: "update", Command: "brew update"}, {Name: "zzz", Command: "ls"}},
+		SnippetGroups:        []savedSnippetGroup{{Name: "ops/empty"}},
 		Highlights:           []savedHighlight{{Pattern: "ERROR", Color: "red"}, {Pattern: "warn", CaseSensitive: true, Color: "amber"}},
 		Forwards:             []savedForward{{Label: "db", HostAddress: "b.example.com", HostUser: "me", HostPort: 22, LocalPort: 5432, DestinationHost: "localhost", DestinationPort: 5432}},
 		ForwardBindAddresses: map[string]string{"web": "0.0.0.0"},
@@ -533,6 +569,49 @@ func TestChangedSavedFieldsRecognizesOneFieldChanges(t *testing.T) {
 	current.Language = "en"
 	if changes = changedSavedFields(previous, current); len(changes) != 2 {
 		t.Fatalf("mixed change = %+v", changes)
+	}
+}
+
+func TestEmptySnippetGroupSurvivesSaveAndReload(t *testing.T) {
+	options := freshOptions(t)
+	options.StatePath = filepath.Join(t.TempDir(), "config.db")
+	state := newTestState(t, options)
+	if !state.createSnippetGroup("Ops/Deploy") {
+		t.Fatal("createSnippetGroup failed")
+	}
+
+	// Verify it is stored as a shared snippet-group record synced with snippets.
+	store, err := configstore.Open(options.StatePath, configFormat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	records, err := store.Records()
+	store.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundRecord := false
+	for _, record := range records {
+		if record.Kind == "snippet-group" && record.ID == "Ops/Deploy" {
+			foundRecord = true
+			if cat, ok := recordSyncCategory(record.Kind); !ok || cat != syncCategorySnippets {
+				t.Fatalf("snippet-group sync category = (%q, %v), want (%q, true)", cat, ok, syncCategorySnippets)
+			}
+		}
+	}
+	if !foundRecord {
+		t.Fatalf("empty snippet group was not persisted as a shared snippet-group record: %+v", records)
+	}
+
+	reloaded := newTestState(t, options)
+	if len(reloaded.snippets.list) != 0 {
+		t.Fatalf("unexpected snippets after reload: %+v", reloaded.snippets.list)
+	}
+	if !reflect.DeepEqual(reloaded.snippets.customGroups, []string{"Ops/Deploy"}) {
+		t.Fatalf("reloaded customGroups = %v, want [Ops/Deploy]", reloaded.snippets.customGroups)
+	}
+	if !reflect.DeepEqual(reloaded.snippets.groups, []string{"Ops", "Ops/Deploy"}) {
+		t.Fatalf("reloaded groups = %v, want [Ops Ops/Deploy]", reloaded.snippets.groups)
 	}
 }
 

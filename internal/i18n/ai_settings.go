@@ -50,6 +50,10 @@ type AISettingsMessages struct {
 	FormBaseURLClaude        string
 	FormModelsURL            string
 	FormModelsURLPH          string
+	FormProxy                string
+	FormProxyPH              string
+	FormProxyHelp            string
+	FormProxySaved           string
 	FormKey                  string
 	FormKeyPH                string
 	FormKeySaved             string
@@ -58,6 +62,7 @@ type AISettingsMessages struct {
 	ErrFormName              string
 	ErrFormBaseURL           string
 	ErrFormModelsURL         string
+	ErrFormProxyURL          string
 	ErrFormKey               string
 	ErrFormSaveFmt           string
 	ErrModelName             string
@@ -69,7 +74,12 @@ type AISettingsMessages struct {
 	CLIFormDescription       string
 	CLIDefaultModel          string
 	CLIModelsNote            string
+	CLIModelsUnsupported     string
+	CLIModelsFetchedFmt      string
+	CLIErrModels             string
 	CLIModelsCheck           string
+	CodexModelsRefresh       string
+	CodexModelsUnavailable   string
 
 	CLIAuthTitle      string
 	CLIAuthLogin      string
@@ -145,24 +155,26 @@ type AISettingsMessages struct {
 	DeleteConfirm string
 
 	// Models.
-	ModelsTitle      string
-	ModelsNoProvider string
-	ModelsOfFmt      string
-	ModelsDescFmt    string
-	ModelsFetch      string
-	ModelsFetching   string
-	ModelsCancel     string
-	ModelsFetchedFmt string
-	ModelsFailedFmt  string
-	ModelsEmpty      string
-	ModelDefault     string
-	ModelUse         string
-	ModelEnabled     string // accessible name of a model's switch
-	ModelAddPH       string
-	ModelAdd         string
-	ModelPageFmt     string
-	ModelPrev        string
-	ModelNext        string
+	ModelsTitle       string
+	ModelsNoProvider  string
+	ModelsOfFmt       string
+	ModelsDescFmt     string
+	ModelsFetch       string
+	ModelsFetching    string
+	ModelsCancel      string
+	ModelsFetchedFmt  string
+	ModelsFailedFmt   string
+	ModelsEmpty       string
+	ModelDefault      string
+	ModelUse          string
+	ModelEnabled      string // accessible name of a model's switch
+	ModelAddPH        string
+	ModelAdd          string
+	ModelPageFmt      string
+	ModelPrev         string
+	ModelNext         string
+	ModelSearchPH     string
+	ModelsSearchEmpty string
 
 	// Model filtering and sorting
 	ModelFilterAll       string
@@ -221,11 +233,14 @@ type AISettingsMessages struct {
 	RiskHigh                string
 	MaxSteps                string
 	MaxStepsDesc            string
+	TargetLimit             string
+	TargetLimitDesc         string
 	ContextLines            string
 	ContextLinesDesc        string
 	ContextOff              string
 	AttachmentTextLimit     string
 	AttachmentTextLimitDesc string
+	SendKey                 string
 	Redact                  string
 	RedactDesc              string
 	History                 string
@@ -243,6 +258,11 @@ type AISettingsMessages struct {
 	MCPHTTPTitle       string
 	MCPHTTPDescription string
 	MCPEnableDesc      string
+	MCPPort            string
+	MCPPortDesc        string
+	MCPPortAutomatic   string
+	MCPPortInvalid     string
+	MCPListenFailedFmt string
 	MCPMode            string
 	MCPModeDesc        string
 	MCPModeObserve     string
@@ -262,6 +282,7 @@ type AISettingsMessages struct {
 	MCPConfigDesc      string
 	MCPCopyURL         string
 	MCPCopyToken       string
+	MCPAntigravityHint string
 	MCPClaudeHint      string
 	MCPCursorHint      string
 	MCPCodexHint       string
@@ -294,6 +315,12 @@ type AISettingsMessages struct {
 	AgentModeDesc            string
 	AgentModeObserve         string
 	AgentModeRun             string
+	AgentTransfer            string
+	AgentTransferNoneDesc    string
+	AgentTransferDesc        string
+	AgentTransferAdd         string
+	AgentTransferRemove      string
+	AgentTransferChoose      string
 	AgentHosts               string
 	AgentHostsNone           string
 	AgentHostsFollow         string

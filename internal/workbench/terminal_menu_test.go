@@ -1,8 +1,10 @@
 package workbench
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -29,7 +31,7 @@ func TestRightClickOpensTheTerminalMenuAtThePointer(t *testing.T) {
 	if _, ok := menuHit(&canvas, state, hitTerminalMenuCopy); ok {
 		t.Fatal("the menu is up before any click")
 	}
-	if result := rightClick(state, session, 400, 300); !result.Handled || !result.Repaint {
+	if result := rightClick(state, session, 400, 260); !result.Handled || !result.Repaint {
 		t.Fatalf("right click = %+v", result)
 	}
 	canvas = gfx.Canvas{}
@@ -38,13 +40,214 @@ func TestRightClickOpensTheTerminalMenuAtThePointer(t *testing.T) {
 	if !ok {
 		t.Fatal("no menu after a right click")
 	}
-	if copyItem.Bounds.X < 400 || copyItem.Bounds.X > 420 || copyItem.Bounds.Y < 300 || copyItem.Bounds.Y > 320 {
+	if copyItem.Bounds.X < 400 || copyItem.Bounds.X > 420 || copyItem.Bounds.Y < 260 || copyItem.Bounds.Y > 280 {
 		t.Fatalf("menu starts at %+v, want at the pointer", copyItem.Bounds)
 	}
 	for _, id := range []gfx.ID{hitTerminalMenuPaste, hitTerminalMenuSelectAll, hitTerminalMenuClearScreen, hitTerminalMenuClear, hitTerminalMenuSplitRight, hitTerminalMenuSplitDown, hitTerminalMenuFiles} {
 		if _, ok := hitByID(&canvas, id); !ok {
 			t.Errorf("menu item %d missing", id)
 		}
+	}
+}
+
+func TestTerminalSelectionMenuLabelsAndDisablesSelectionActions(t *testing.T) {
+	state, _, _, _ := liveSession(t)
+	session, ok := state.sessionByIDPointer(state.activeSessionID)
+	if !ok {
+		t.Fatal("no active session")
+	}
+	state.Paint(&gfx.Canvas{}, gfx.Size{Width: 1400, Height: 900})
+	rightClick(state, session, 400, 300)
+	var canvas gfx.Canvas
+	state.Paint(&canvas, gfx.Size{Width: 1400, Height: 900})
+	copyItem, copyOK := menuHit(&canvas, state, hitTerminalMenuCopy)
+	pasteSelection, pasteOK := menuHit(&canvas, state, hitTerminalMenuPasteSelection)
+	if !copyOK || copyItem.Label != state.messages.MenuCopy || !copyItem.Disabled {
+		t.Fatalf("copy row = %+v, want disabled %q", copyItem, state.messages.MenuCopy)
+	}
+	if !pasteOK || pasteSelection.Label != state.messages.MenuPasteSelection || !pasteSelection.Disabled {
+		t.Fatalf("paste selection row = %+v, want disabled %q", pasteSelection, state.messages.MenuPasteSelection)
+	}
+}
+
+func TestTerminalMenuCCopiesTheSelection(t *testing.T) {
+	state, session, geometry := selectionState()
+	session.term.screen.Write([]byte("hello world"))
+	session.term.selection.selectRange(
+		session.term.screen.PointAt(term.Position{Row: 0, Column: 0}),
+		session.term.screen.PointAt(term.Position{Row: 0, Column: 4}),
+	)
+	var copied string
+	state.options.SetClipboardText = func(value string) error { copied = value; return nil }
+	x, y := cellPoint(geometry, 0, 0, state.cellWidth, state.cellHeight)
+	rightClick(state, session, x, y)
+	result := state.Shortcut(gfx.KeyEvent{Target: terminalTestHit(state, session), Text: "c"})
+	if !result.Handled || copied != "hello" || state.terminalMenu.open {
+		t.Fatalf("C result = %+v, copied=%q, menu=%v", result, copied, state.terminalMenu.open)
+	}
+}
+
+func TestTerminalMenuESendsTheSelectionThroughPasteReview(t *testing.T) {
+	state, session, geometry := selectionState()
+	shell := &fakeShell{done: make(chan struct{})}
+	session.term.shell = shell
+	session.term.screen.Write([]byte("one\r\ntwo"))
+	session.term.selection.selectRange(
+		session.term.screen.PointAt(term.Position{Row: 0, Column: 0}),
+		session.term.screen.PointAt(term.Position{Row: 1, Column: 2}),
+	)
+	x, y := cellPoint(geometry, 0, 0, state.cellWidth, state.cellHeight)
+	rightClick(state, session, x, y)
+	result := state.Shortcut(gfx.KeyEvent{Target: terminalTestHit(state, session), Text: "e"})
+	if !result.Handled || state.modal != modalPasteReview || state.terminalMenu.open || len(shell.input) != 0 {
+		t.Fatalf("E result = %+v, modal=%v, menu=%v, input=%q", result, state.modal, state.terminalMenu.open, shell.input)
+	}
+}
+
+func TestTerminalMenuESendsASingleLineSelection(t *testing.T) {
+	state, session, geometry := selectionState()
+	shell := &fakeShell{done: make(chan struct{})}
+	session.term.shell = shell
+	session.term.screen.Write([]byte("hello"))
+	session.term.selection.selectRange(
+		session.term.screen.PointAt(term.Position{Row: 0, Column: 0}),
+		session.term.screen.PointAt(term.Position{Row: 0, Column: 4}),
+	)
+	x, y := cellPoint(geometry, 0, 0, state.cellWidth, state.cellHeight)
+	rightClick(state, session, x, y)
+	result := state.Shortcut(gfx.KeyEvent{Target: terminalTestHit(state, session), Text: "e"})
+	if !result.Handled || string(shell.input) != "hello" || session.term.selection.selected || state.terminalMenu.open {
+		t.Fatalf("E result = %+v, input=%q, selected=%v, menu=%v", result, shell.input, session.term.selection.selected, state.terminalMenu.open)
+	}
+}
+
+func TestTerminalMenuCompositionMessages(t *testing.T) {
+	state, session, geometry := selectionState()
+	shell := &fakeShell{done: make(chan struct{})}
+	session.term.shell = shell
+	var copied string
+	state.options.SetClipboardText = func(value string) error { copied = value; return nil }
+	session.term.screen.Write([]byte("hello"))
+	session.term.selection.selectRange(
+		session.term.screen.PointAt(term.Position{Row: 0, Column: 0}),
+		session.term.screen.PointAt(term.Position{Row: 0, Column: 4}),
+	)
+	x, y := cellPoint(geometry, 0, 0, state.cellWidth, state.cellHeight)
+	state.terminalText(session.ID, app.TextEvent{Kind: app.TextSetMarked, Text: "ni", MarkedSelection: app.TextRange{Start: 2, End: 2}})
+	rightClick(state, session, x, y)
+	for _, event := range []app.TextEvent{
+		{Kind: app.TextSetMarked, Text: "c"}, {Kind: app.TextInsert, Text: "c"},
+		{Kind: app.TextSetMarked, Text: "e"}, {Kind: app.TextInsert, Text: "e"},
+		{Kind: app.TextUnmark},
+	} {
+		result := state.terminalText(session.ID, event)
+		if !result.Composing || result.Value != "ni" || !state.terminalMenu.open || shell.typed() != "" || copied != "" {
+			t.Fatalf("IME notification %+v changed the menu or composition: ack=%+v open=%v shell=%q copied=%q", event, result, state.terminalMenu.open, shell.typed(), copied)
+		}
+	}
+}
+
+func TestTerminalSelectionMenuWhileTyping(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("the Windows menu captures key presses before the input method")
+	}
+	for _, tc := range []struct {
+		name, composition, letter, wantShell, wantCopy string
+	}{
+		{"send", "", "e", "hello", ""},
+		{"copy", "", "c", "", "hello"},
+		{"send-while-composing", "ni", "e", "hello", ""},
+		{"copy-while-composing", "ni", "c", "", "hello"},
+		{"escape-while-composing", "ni", "Escape", "", ""},
+		{"click-away-while-composing", "ni", "click away", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state, _, _, shell := liveSession(t)
+			session := &state.sessions[0]
+			var copied string
+			state.options.SetClipboardText = func(value string) error { copied = value; return nil }
+			size := gfx.Size{Width: 1400, Height: 900}
+			state.Resize(size)
+			driver := paneDriver(t, state, size)
+			clickPaneGrid(t, state, driver, session)
+			session.term.screen.Write([]byte("\x1b[2J\x1b[Hhello"))
+			session.term.selection.selectRange(session.term.screen.PointAt(term.Position{}),
+				session.term.screen.PointAt(term.Position{Column: 4}))
+			must := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.composition != "" {
+				must(driver.Compose(tc.composition))
+			}
+			focus := terminalOf(state, session)
+			hit := hitOf(t, driver, focus)
+			must(driver.ClickButton(hit.Bounds.X+20, hit.Bounds.Y+40, gfx.PointerButtonSecondary))
+			if !state.terminalMenu.open {
+				t.Fatal("right click did not open the menu")
+			}
+			if session.term.preedit.Value != tc.composition {
+				t.Fatalf("opening the menu changed composition from %q to %q", tc.composition, session.term.preedit.Value)
+			}
+			switch tc.letter {
+			case "Escape":
+				must(driver.Key(gfx.KeyEscape, 0))
+			case "click away":
+				must(driver.Click(hit.Bounds.X+hit.Bounds.Width-16, hit.Bounds.Y+40))
+			default:
+				// Other menu keys cannot become composition text, and holding
+				// the mnemonic must not type a second letter after it closes.
+				must(driver.KeyDown(gfx.KeyUnknown, "x"))
+				must(driver.KeyUp(gfx.KeyUnknown, "x"))
+				must(driver.KeyDown(gfx.KeyUnknown, tc.letter))
+				must(driver.KeyDown(gfx.KeyUnknown, tc.letter))
+				must(driver.KeyUp(gfx.KeyUnknown, tc.letter))
+			}
+			if state.terminalMenu.open || shell.typed() != tc.wantShell || copied != tc.wantCopy {
+				t.Fatalf("after menu key: open=%v shell=%q clipboard=%q", state.terminalMenu.open, shell.typed(), copied)
+			}
+			after := driver.Snapshot()
+			if after.Focused != focus {
+				t.Fatalf("keyboard did not return to the terminal: focus=%v want=%v", after.Focused, focus)
+			}
+			if tc.composition != "" {
+				editor := after.Editor
+				if editor == nil || !editor.Composing || editor.Value != tc.composition {
+					t.Fatalf("original composition after closing the menu: %+v", editor)
+				}
+				must(driver.Compose("nihao"))
+				must(driver.Type("你好"))
+				if shell.typed() != tc.wantShell+"你好" {
+					t.Fatalf("resuming composition wrote %q", shell.typed())
+				}
+			}
+		})
+	}
+}
+
+func TestTerminalMenuSelectionKeysRequireAnUnmodifiedPress(t *testing.T) {
+	state, session, geometry := selectionState()
+	shell := &fakeShell{done: make(chan struct{})}
+	session.term.shell = shell
+	session.term.screen.Write([]byte("hello"))
+	session.term.selection.selectRange(
+		session.term.screen.PointAt(term.Position{Row: 0, Column: 0}),
+		session.term.screen.PointAt(term.Position{Row: 0, Column: 4}),
+	)
+	state.options.SetClipboardText = func(string) error { t.Fatal("modified key copied selection"); return nil }
+	x, y := cellPoint(geometry, 0, 0, state.cellWidth, state.cellHeight)
+	rightClick(state, session, x, y)
+	state.Shortcut(gfx.KeyEvent{Target: terminalTestHit(state, session), Text: "c", Modifiers: gfx.ModifierShift})
+	if !state.terminalMenu.open {
+		t.Fatal("Shift+C closed the menu")
+	}
+	if result := state.Shortcut(gfx.KeyEvent{Target: terminalTestHit(state, session), Text: "e", Repeat: true}); result.Handled {
+		t.Fatalf("repeated E was consumed: %+v", result)
+	}
+	if !state.terminalMenu.open || len(shell.input) != 0 {
+		t.Fatalf("repeated E changed menu/input: menu=%v input=%q", state.terminalMenu.open, shell.input)
 	}
 }
 
@@ -445,7 +648,7 @@ func TestALocalTerminalPathOpensInTheSystemFileManager(t *testing.T) {
 	// there, which is not a remote path at all.
 	remoteScreen := term.New(80, 24, 100)
 	remoteScreen.Write([]byte("/srv/report.txt\r\n"))
-	remote := &Session{ID: 2, host: Host{Protocol: protocolSSH, Address: "box"}, conn: newLocalConn("", networkProxyDirect), term: &terminal{screen: remoteScreen}}
+	remote := &Session{ID: 2, host: Host{Protocol: protocolSSH, Address: "box"}, conn: &fakeConn{}, term: &terminal{screen: remoteScreen}}
 	state.terminalMenu = terminalMenu{open: true, session: remote.ID}
 	state.offerActionsAt(remote, term.Position{Row: 0, Column: 2})
 	if got := state.terminalMenu.found[0].kind; got != actionFiles {
@@ -470,5 +673,118 @@ func TestALocalTerminalPathOpensInTheSystemFileManager(t *testing.T) {
 	state.offerActionsAt(remembered, term.Position{Row: 0, Column: 2})
 	if state.terminalMenu.count != 1 || state.terminalMenu.found[0].kind != actionReveal || state.terminalMenu.found[0].target != file {
 		t.Fatalf("remembered localDirectory actions = %+v, want reveal %q", state.terminalMenu.found[:state.terminalMenu.count], file)
+	}
+}
+
+// A path the terminal soft-wrapped is copied whole: the menu row names the text
+// the wrap split, not only the part that fits the row the pointer is on.
+func TestTheMenuCopiesASoftWrappedPathWhole(t *testing.T) {
+	state := newTestState(t, testOptions(t))
+	path := "/srv/" + strings.Repeat("segment/", 8) + "report-final.txt"
+	screen := term.New(20, 6, 100)
+	screen.Write([]byte(path + "\r\n"))
+	session := &Session{ID: 1, host: Host{Protocol: protocolSSH, Address: "box"}, conn: &fakeConn{}, term: &terminal{screen: screen}}
+	state.terminalMenu = terminalMenu{open: true, session: session.ID}
+	// The pointer is on the second row the path wrapped onto.
+	state.offerActionsAt(session, term.Position{Row: 1, Column: 2})
+	var item detected
+	for _, found := range state.terminalMenu.found[:state.terminalMenu.count] {
+		if found.kind == actionCopy {
+			item = found
+		}
+	}
+	if item.target != path {
+		t.Fatalf("copy row targets %q, want %q", item.target, path)
+	}
+	copied := ""
+	state.options.SetClipboardText = func(text string) error { copied = text; return nil }
+	state.runAction(session, item)
+	if copied != path {
+		t.Fatalf("copied %q, want %q", copied, path)
+	}
+}
+
+func TestTerminalMenuSelectAllCoversScrollbackAndAltScreen(t *testing.T) {
+	state, _, _, shell := liveSession(t)
+	copied := ""
+	state.options.SetClipboardText = func(text string) error {
+		copied = text
+		return nil
+	}
+	state.terminalCopyOnSelect = true
+	session, _ := state.sessionByIDPointer(state.activeSessionID)
+	var b strings.Builder
+	for i := 1; i <= 120; i++ {
+		fmt.Fprintf(&b, "line-%03d\r\n", i)
+	}
+	b.WriteString("prompt-end")
+	shell.say(b.String())
+	state.Wake()
+	if session.term.screen.Scrollback() == 0 {
+		t.Fatal("expected scrollback lines")
+	}
+
+	copyViaMenu := func() string {
+		copied = ""
+		state.Paint(&gfx.Canvas{}, gfx.Size{Width: 1400, Height: 900})
+		rightClick(state, session, 400, 300)
+		if !state.terminalMenu.open {
+			t.Fatal("menu did not open")
+		}
+		chooseMenu(t, state, hitTerminalMenuCopy)
+		return copied
+	}
+
+	state.Paint(&gfx.Canvas{}, gfx.Size{Width: 1400, Height: 900})
+	rightClick(state, session, 400, 300)
+	_, texts := paintedTexts(state)
+	foundSelectAllChord := false
+	for i := 1; i < len(texts); i++ {
+		if texts[i] == state.messages.MenuSelectAll && texts[i-1] == "A" {
+			foundSelectAllChord = true
+			break
+		}
+	}
+	if !foundSelectAllChord {
+		t.Fatalf("terminal context menu missing Select All shortcut keycap before %q in %v", state.messages.MenuSelectAll, texts)
+	}
+	chooseMenu(t, state, hitTerminalMenuSelectAll)
+	if !session.term.selection.selected || session.term.selection.copied != copied || copied != session.term.selection.text(session.term.screen) {
+		t.Fatalf("Select All did not select and copy the retained output: selected=%v internal=%q clipboard=%q",
+			session.term.selection.selected, session.term.selection.copied, copied)
+	}
+	got := copyViaMenu()
+	if !strings.Contains(got, "line-001") || !strings.Contains(got, "line-060") || !strings.Contains(got, "prompt-end") {
+		t.Fatalf("Select All copy missing scrollback or live screen: %q", got)
+	}
+
+	// Scrolling up into history must still select from the oldest retained line
+	// through the bottom of the active screen, not the visible viewport alone.
+	session.term.selection.clear()
+	session.term.screen.Scroll(session.term.screen.Scrollback())
+	state.Paint(&gfx.Canvas{}, gfx.Size{Width: 1400, Height: 900})
+	rightClick(state, session, 400, 300)
+	chooseMenu(t, state, hitTerminalMenuSelectAll)
+	if copied != session.term.selection.text(session.term.screen) || session.term.selection.copied != copied {
+		t.Fatalf("scrolled Select All did not copy the retained output: clipboard=%q internal=%q", copied, session.term.selection.copied)
+	}
+	gotScrolled := copyViaMenu()
+	if !strings.Contains(gotScrolled, "line-001") || !strings.Contains(gotScrolled, "prompt-end") {
+		t.Fatalf("scrolled Select All copy missed retained range: %q", gotScrolled)
+	}
+
+	// On the alternate screen, Select All covers the alternate buffer only.
+	session.term.selection.clear()
+	shell.say("\x1b[?1049halt-first\r\nalt-last")
+	state.Wake()
+	state.Paint(&gfx.Canvas{}, gfx.Size{Width: 1400, Height: 900})
+	rightClick(state, session, 400, 300)
+	chooseMenu(t, state, hitTerminalMenuSelectAll)
+	if copied != session.term.selection.text(session.term.screen) || session.term.selection.copied != copied {
+		t.Fatalf("alternate-screen Select All did not copy the selection: clipboard=%q internal=%q", copied, session.term.selection.copied)
+	}
+	gotAlt := copyViaMenu()
+	if !strings.Contains(gotAlt, "alt-first") || !strings.Contains(gotAlt, "alt-last") || strings.Contains(gotAlt, "line-001") {
+		t.Fatalf("alt screen Select All copy = %q", gotAlt)
 	}
 }

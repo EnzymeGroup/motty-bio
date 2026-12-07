@@ -7,13 +7,14 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/vivaui/viva/gfx"
-	"github.com/vivaui/viva/ui"
 	"motty/internal/i18n"
 	"motty/internal/monitoring"
 	"motty/internal/remotestats"
 	"motty/internal/sshconn"
 	"motty/internal/workbench/icons"
+
+	"github.com/vivaui/viva/gfx"
+	"github.com/vivaui/viva/ui"
 )
 
 type dashboardRow struct {
@@ -310,7 +311,7 @@ func (s *State) paintDashboardHost(c *gfx.Canvas, p *monitoring.Panel, h Host, r
 		if !s.dashboardShown(box) {
 			continue
 		}
-		c.RoundedBorder(box, 7, 1, pal.line, pal.workspace)
+		c.RoundedBorder(box, cornerPx(7), 1, pal.line, pal.workspace)
 		c.DrawIcon(glyphs[metric], gfx.Rect{X: box.X + 12, Y: box.Y + 13, Width: 14, Height: 14}, pal.muted)
 		if metric != 4 {
 			monitorLabel(c, labels[metric], gfx.Rect{X: box.X + 34, Y: box.Y + 6, Width: 74, Height: 28}, 13, pal.text, gfx.WeightMedium)
@@ -328,6 +329,11 @@ func (s *State) paintDashboardHost(c *gfx.Canvas, p *monitoring.Panel, h Host, r
 			value = dashboardGPUPercent(g, present)
 		}
 		monitorRight(c, value, gfx.Rect{X: box.X + 85, Y: box.Y + 6, Width: max(0, box.Width-97), Height: 28}, font, pal.text, gfx.WeightSemibold)
+		if metric == 0 && !r.snapshot.DetailsFailed && !r.snapshot.Details.LoadUnavailable && r.snapshot.Details.CPUCount > 0 {
+			load := r.snapshot.Details.Load
+			loadText := fmt.Sprintf(s.messages.Monitor.LoadFmt, load[0], load[1], load[2])
+			monitorRight(c, loadText, gfx.Rect{X: box.X + 34, Y: box.Y + 33, Width: box.Width - 46, Height: 16}, 11, pal.muted, gfx.WeightRegular)
+		}
 		if metric == 1 && r.capacity != "" {
 			monitorRight(c, r.capacity, gfx.Rect{X: box.X + 34, Y: box.Y + 33, Width: box.Width - 46, Height: 16}, 11, pal.muted, gfx.WeightRegular)
 		}
@@ -364,7 +370,7 @@ func (s *State) paintDashboardHost(c *gfx.Canvas, p *monitoring.Panel, h Host, r
 				if !s.dashboardShown(box) {
 					continue
 				}
-				c.RoundedBorder(box, 6, 1, pal.line, pal.workspace)
+				c.RoundedBorder(box, cornerPx(6), 1, pal.line, pal.workspace)
 				c.DrawIcon(icons.HardDrive, gfx.Rect{X: box.X + 8, Y: box.Y + 10, Width: 14, Height: 14}, amber)
 				monitorLabel(c, disk.Path, gfx.Rect{X: box.X + 28, Y: box.Y, Width: max(40, box.Width-242), Height: 34}, 12, pal.text, gfx.WeightMedium)
 				monitorRight(c, fmt.Sprintf("%.0f%%", disk.Percent), gfx.Rect{X: box.X + box.Width - 210, Y: box.Y, Width: 38, Height: 34}, 13, pal.text, gfx.WeightSemibold)

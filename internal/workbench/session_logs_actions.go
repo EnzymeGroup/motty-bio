@@ -33,13 +33,13 @@ func (state *State) reopenSessionLogRecord(id string) {
 	if state.jumpToLogSession(id) {
 		return
 	}
-	if record.Protocol == sessionlog.ProtocolLocal && record.TargetKind != sessionlog.TargetShared {
+	if record.Protocol == sessionlog.ProtocolLocal && record.TargetKind == sessionlog.TargetLocal {
 		state.openLocalTerminal()
 		return
 	}
 	host, ok := state.sessionLogHost(record)
 	if !ok {
-		state.activeSection = sectionHosts
+		state.setActiveSection(sectionHosts)
 		state.save()
 		return
 	}
@@ -88,35 +88,25 @@ func (state *State) locateSessionLogHost(id string) {
 		state.setHostFilter(false, "")
 		state.hostRevealID = host.ID
 	}
-	state.activeSection = sectionHosts
+	state.setActiveSection(sectionHosts)
 	state.save()
 }
 
 func (state *State) sessionLogHostOffset(id uint32, width float32) float32 {
+	if state.hostView == hostViewGrid {
+		offset, _ := state.hostGridMeasure(width, id)
+		return offset
+	}
 	var offset float32
-	run := 0
-	columns := state.hostGridColumnCount(width)
 	for _, entry := range state.hostTreeRows {
 		if entry.Kind == hostTreeGroup {
-			if state.hostView == hostViewGrid {
-				offset += float32((run+columns-1)/columns)*(hostCardHeight+hostCardGap) + hostGridHeader
-				run = 0
-			} else {
-				offset += hostGroupRowHeight
-			}
+			offset += hostGroupRowHeight
 			continue
 		}
 		if state.hosts[entry.HostIndex].ID == id {
-			if state.hostView == hostViewGrid {
-				offset += float32(run/columns) * (hostCardHeight + hostCardGap)
-			}
 			return offset
 		}
-		if state.hostView == hostViewGrid {
-			run++
-		} else {
-			offset += hostRowHeight
-		}
+		offset += hostRowHeight
 	}
 	return 0
 }

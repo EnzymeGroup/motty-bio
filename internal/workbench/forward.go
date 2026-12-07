@@ -54,9 +54,14 @@ type forwardRecord struct {
 	pending       bool
 	starting      bool
 	startID       uint64
-	lastError     string
-	detail        string
-	cells         [5]string
+	// reviveSessionID remembers the tab session whose automatic reconnect
+	// exhausted its attempts while this Resume forward was waiting, so a later
+	// network recovery that revives that tab re-attaches the forward too.
+	reviveSessionID uint32
+	lastError       string
+	refusedNotified bool
+	detail          string
+	cells           [5]string
 }
 
 type forwardStartResult struct {
@@ -259,6 +264,7 @@ func (forward *forwardRecord) refresh(messages i18n.Messages, hostAvailable bool
 			status = messages.ForwardRunningError
 		} else {
 			forward.lastError = ""
+			forward.refusedNotified = false
 			forward.detail = fmt.Sprintf(messages.ForwardTrafficFmt, runtime.Accepted, runtime.Uploaded, runtime.Downloaded)
 			status = fmt.Sprintf(messages.ForwardRunningFmt, runtime.Active)
 		}
@@ -296,6 +302,8 @@ func (forward *forwardRecord) stop() {
 	forward.pending = false
 	forward.starting = false
 	forward.startID = 0
+	forward.reviveSessionID = 0
+	forward.refusedNotified = false
 }
 
 // hold closes what the forward runs and leaves it waiting for its session to
@@ -535,7 +543,7 @@ func (state *State) forwardHostChoices() []uint32 {
 	editor := &state.forwardEditor
 	choices := editor.hostChoices[:0]
 	for _, host := range state.hosts {
-		if host.isSSH() && !host.mosh() {
+		if host.isSSH() && !host.bootTerminal() {
 			choices = append(choices, host.ID)
 		}
 	}
@@ -557,10 +565,10 @@ func (state *State) openForwardDialog() {
 		return
 	}
 	hostID := state.selectedHostID
-	if host, ok := state.hostByID(hostID); !ok || !host.isSSH() || host.mosh() {
+	if host, ok := state.hostByID(hostID); !ok || !host.isSSH() || host.bootTerminal() {
 		hostID = 0
 		for _, host := range state.hosts {
-			if host.isSSH() && !host.mosh() {
+			if host.isSSH() && !host.bootTerminal() {
 				hostID = host.ID
 				break
 			}
@@ -647,6 +655,7 @@ func (state *State) submitForwardDialog() {
 			}
 			f.refresh(state.messages, state.forwardHostAvailable(*f))
 			state.releaseForwardTunnel(tunnelID)
+			state.syncLinkWatch()
 			state.status = state.messages.ForwardUpdated + f.Label
 			state.closeForwardDialog()
 			state.save()
@@ -720,6 +729,7 @@ func (state *State) removeForwardByID(id uint32) {
 		state.forwards[index].stop()
 		state.forwards = slices.Delete(state.forwards, index, index+1)
 		state.releaseForwardTunnel(removed.sessionID)
+		state.syncLinkWatch()
 		if state.selectedForwardID == removed.ID {
 			state.selectedForwardID = 0
 			if len(state.forwards) > 0 {
@@ -746,9 +756,11 @@ func (state *State) toggleForwardByID(id uint32) {
 		forward.lastError = ""
 		forward.refresh(state.messages, state.forwardHostAvailable(*forward))
 		state.releaseForwardTunnel(tunnelID)
+		state.syncLinkWatch()
 		state.status = state.messages.ForwardStoppedStatus + forward.Label
 		return
 	}
+	forward.reviveSessionID = 0
 	host, ok := state.forwardHost(*forward)
 	if !ok {
 		forward.lastError = state.messages.ForwardHostUnavailable
@@ -783,6 +795,7 @@ func (state *State) toggleForwardByID(id uint32) {
 	state.status = fmt.Sprintf(state.messages.ForwardConnectingFmt, host.Label)
 	if fresh {
 		state.dialForwardTunnel(tunnel)
+		state.syncLinkWatch()
 	}
 	state.save()
 }
@@ -834,6 +847,7 @@ func (state *State) failForward(forward *forwardRecord, message string) {
 	forward.pending = false
 	forward.starting = false
 	forward.startID = 0
+	forward.reviveSessionID = 0
 	forward.lastError = message
 	forward.refresh(state.messages, state.forwardHostAvailable(*forward))
 	state.releaseForwardTunnel(tunnelID)
@@ -842,7 +856,9 @@ func (state *State) failForward(forward *forwardRecord, message string) {
 
 func (state *State) startForward(forward *forwardRecord, session *Session) {
 	forward.pending = false
+	forward.reviveSessionID = 0
 	forward.lastError = ""
+	forward.refusedNotified = false
 	if message := state.forwardPortConflict(*forward); message != "" {
 		state.failForward(forward, message)
 		return
@@ -936,9 +952,11 @@ func (state *State) startPendingForwards(session *Session) {
 // the tab is connected, and stop if the retry is canceled or gives up.
 func (state *State) stopSessionForwards(sessionID uint32, failed bool) {
 	resume := false
+	revive := false
 	if failed {
 		session, ok := state.sessionByIDPointer(sessionID)
 		resume = ok && session.reconnectPending
+		revive = ok && session.reconnectExhausted
 	}
 	for index := range state.forwards {
 		forward := &state.forwards[index]
@@ -952,7 +970,46 @@ func (state *State) stopSessionForwards(sessionID uint32, failed bool) {
 			if failed {
 				forward.lastError = state.messages.ForwardConnectionClosed
 			}
+			if revive && forward.Resume {
+				forward.reviveSessionID = sessionID
+			}
 		}
+		forward.refresh(state.messages, state.forwardHostAvailable(*forward))
+	}
+}
+
+// clearRevivingForwardsForSession forgets forwards that were waiting for a
+// tab's exhausted reconnect to revive, as when the user cancels or closes the
+// tab.
+func (state *State) clearRevivingForwardsForSession(sessionID uint32) {
+	for index := range state.forwards {
+		if state.forwards[index].reviveSessionID == sessionID {
+			state.forwards[index].reviveSessionID = 0
+		}
+	}
+}
+
+// clearAllRevivingForwards forgets every forward waiting for a network
+// recovery, as when automatic reconnect is turned off.
+func (state *State) clearAllRevivingForwards() {
+	for index := range state.forwards {
+		state.forwards[index].reviveSessionID = 0
+	}
+}
+
+// reviveSessionForwards re-attaches Resume forwards whose tab just revived
+// after a network recovery so they start again once the tab connects.
+func (state *State) reviveSessionForwards(sessionID uint32) {
+	for index := range state.forwards {
+		forward := &state.forwards[index]
+		if !forward.Resume || forward.reviveSessionID != sessionID ||
+			forward.runner != nil || forward.pending || forward.starting {
+			continue
+		}
+		forward.reviveSessionID = 0
+		forward.sessionID = sessionID
+		forward.pending = true
+		forward.lastError = ""
 		forward.refresh(state.messages, state.forwardHostAvailable(*forward))
 	}
 }
@@ -992,8 +1049,16 @@ func (state *State) releaseWaitingForwards() {
 		if ok && (session.reconnectPending || session.phase != sshconn.PhaseClosed && session.phase != sshconn.PhaseFailed) {
 			continue
 		}
+		// A tab whose retries just ran out (a stricter reconnect policy took
+		// effect) is revived by the next network recovery, so its Resume
+		// forwards stay attached to it, as stopSessionForwards does.
+		sessionID := forward.sessionID
+		revive := ok && session.reconnectExhausted && forward.Resume
 		forward.stop()
 		forward.lastError = state.messages.ForwardConnectionClosed
+		if revive {
+			forward.reviveSessionID = sessionID
+		}
 		forward.refresh(state.messages, state.forwardHostAvailable(*forward))
 	}
 }
@@ -1011,6 +1076,10 @@ func (state *State) pumpForwards() {
 			continue
 		}
 		forward.refresh(state.messages, state.forwardHostAvailable(*forward))
+		if status.LastError != nil && sshconn.IsChannelRefused(status.LastError) && !forward.refusedNotified {
+			forward.refusedNotified = true
+			state.showActionWarning(forward.Label, forwardFailureText(state.messages, *forward, status.LastError))
+		}
 	}
 }
 
@@ -1028,7 +1097,12 @@ func (state *State) pumpForwardStarts() {
 			forward.starting = false
 			forward.startID = 0
 			if result.err != nil {
-				state.failForward(forward, result.err.Error())
+				message := result.err.Error()
+				if sshconn.IsRemoteForwardRefused(result.err) {
+					message = state.messages.ForwardRemoteRefusedHint
+					state.showActionWarning(forward.Label, message)
+				}
+				state.failForward(forward, message)
 				continue
 			}
 			forward.runner = result.runner

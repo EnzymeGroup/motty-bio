@@ -168,6 +168,16 @@ func (route proxyRecord) relayCommand() string {
 	return defaultRelayCommand
 }
 
+// proxyHostRole is which end of the route a host created from the route
+// dialog fills.
+type proxyHostRole uint8
+
+const (
+	proxyRoleNone proxyHostRole = iota
+	proxyRoleTarget
+	proxyRoleJump
+)
+
 type proxyEditor struct {
 	targetID uint32
 	jumpID   uint32
@@ -179,6 +189,11 @@ type proxyEditor struct {
 	// targetChoices and jumpChoices are the choices the comboboxes offer,
 	// rebuilt when the dialog is declared.
 	targetChoices, jumpChoices []uint32
+	// takenTargets is the set of hosts another route already reaches, which the
+	// target picker does not offer. It is built once for the dialog, which the
+	// picker asks for every host in every paint, and refreshProxies clears it
+	// when a route changes behind the dialog.
+	takenTargets map[uint32]bool
 	// focusTarget asks the next declaration to put the keyboard in the target
 	// combobox, as the hand-painted dialog did when it opened.
 	focusTarget bool
@@ -189,6 +204,11 @@ type proxyEditor struct {
 	// fromHostForm remembers that the host form opened this route dialog, so
 	// closing it returns to the form instead of to the page.
 	fromHostForm bool
+	// newHostRole and newHostID track the host form opened from this dialog to
+	// create the target or jump host: newHostID is the ID the host takes if it is
+	// saved, and the dialog adopts it into the role when the form closes.
+	newHostRole proxyHostRole
+	newHostID   uint32
 	// dialogBody is where the dialog body laid out the controls painted by hand.
 	dialogBody proxyDialogBody
 	// The target and jump hosts are page comboboxes in labelled rows.
@@ -234,13 +254,32 @@ func (editor *proxyEditor) syncChoices() {
 	editor.targetChoice, editor.jumpChoice = editor.targetID, editor.jumpID
 }
 
+// takenProxyTargets is the set of hosts a route other than the one the dialog
+// edits already reaches. A route takes one target, so the target picker offers
+// none of them. The picker asks for every host in every paint, so the set is
+// built once for the dialog rather than searched route by route for each host;
+// refreshProxies clears it so a route changed behind the dialog is still seen.
+func (state *State) takenProxyTargets() map[uint32]bool {
+	editor := &state.proxyEditor
+	if editor.takenTargets == nil {
+		editor.takenTargets = make(map[uint32]bool, len(state.proxies))
+		for _, route := range state.proxies {
+			if route.ID != editor.routeID {
+				editor.takenTargets[route.TargetID] = true
+			}
+		}
+	}
+	return editor.takenTargets
+}
+
 // proxyTargetChoices are the hosts a route can reach: route targets that no
 // other route has taken.
 func (state *State) proxyTargetChoices() []uint32 {
 	editor := &state.proxyEditor
 	choices := editor.targetChoices[:0]
+	taken := state.takenProxyTargets()
 	for _, host := range state.hosts {
-		if host.isRouteTarget() && !state.proxyTargetConfiguredExcluding(host.ID, editor.routeID) {
+		if host.isRouteTarget() && !taken[host.ID] {
 			choices = append(choices, host.ID)
 		}
 	}
@@ -268,6 +307,21 @@ func (state *State) hostPickerName(id uint32) string {
 		return host.Label
 	}
 	return ""
+}
+
+// hostPickerOption describes a host combobox choice. The muted detail carries
+// the group and the address, so hosts that share a name stay distinguishable in
+// the list and in the closed field, and a search by either finds the host.
+func (state *State) hostPickerOption(id uint32) ui.ComboboxOption {
+	host, ok := state.hostByID(id)
+	if !ok {
+		return ui.ComboboxOption{}
+	}
+	detail := host.Address
+	if group := strings.TrimSpace(host.Group); group != "" {
+		detail = group + " · " + detail
+	}
+	return ui.ComboboxOption{Label: host.Label, Detail: detail}
 }
 
 func (editor *proxyEditor) relayCommand() string {
@@ -315,42 +369,67 @@ func (state *State) hostJumpRouteUsable(host Host) bool {
 	return state.sshHostCount() >= 1
 }
 
-// canAddJumpRoute reports whether any host could take a route now.
-func (state *State) canAddJumpRoute() bool {
-	for _, host := range state.hosts {
-		if state.hostJumpRouteUsable(host) {
-			return true
-		}
-	}
-	return false
-}
-
 // canBatchAssociateProxies reports whether the batch dialog has a jump host and
 // at least one other host to associate with it.
 func (state *State) canBatchAssociateProxies() bool {
 	return state.sshHostCount() >= 1 && state.routeTargetCount() >= 2
 }
 
+// openProxyDialog opens the route dialog from the routes page. Hosts missing
+// for either end are created from the dialog itself, so it opens whatever is
+// saved.
 func (state *State) openProxyDialog() {
-	if !state.canAddJumpRoute() {
-		state.showActionWarning(state.messages.ProxyDialogTitle, state.messages.ErrProxyHostsRequired)
-		return
-	}
 	targetID := state.selectedHostID
-	if host, ok := state.hostByID(targetID); !ok || !state.hostJumpRouteUsable(host) {
+	if host, ok := state.hostByID(targetID); !ok || !state.proxyTargetSelectable(host.ID) {
 		targetID = 0
 		for _, host := range state.hosts {
-			if state.hostJumpRouteUsable(host) {
+			if state.proxyTargetSelectable(host.ID) {
 				targetID = host.ID
 				break
 			}
 		}
 	}
-	if targetID == 0 {
-		state.showActionWarning(state.messages.ProxyDialogTitle, state.messages.ErrProxyTargetTaken)
-		return
+	jumpID := uint32(0)
+	for _, host := range state.hosts {
+		if host.ID != targetID && host.isSSH() {
+			jumpID = host.ID
+			break
+		}
 	}
-	state.openProxyDialogForHost(targetID, false)
+	state.proxyEditor.reset(targetID, jumpID)
+	state.proxyDialogError = ""
+	state.modal = modalNewProxy
+}
+
+// openHostFromProxyDialog opens the new-host form over the route dialog to
+// create the host for one end of the route. Closing the form returns to the
+// dialog, which adopts the host if it was saved.
+func (state *State) openHostFromProxyDialog(role proxyHostRole) {
+	editor := &state.proxyEditor
+	editor.newHostRole, editor.newHostID = role, state.nextHostID
+	state.openHostDialog()
+}
+
+// adoptNewProxyHost returns from the host form to the route dialog and puts the
+// host the form saved, if it did, into the end it was opened for.
+func (state *State) adoptNewProxyHost() bool {
+	editor := &state.proxyEditor
+	role, id := editor.newHostRole, editor.newHostID
+	if role == proxyRoleNone {
+		return false
+	}
+	editor.newHostRole, editor.newHostID = proxyRoleNone, 0
+	if _, saved := state.hostByID(id); saved {
+		switch role {
+		case proxyRoleTarget:
+			state.chooseProxyTarget(id)
+		case proxyRoleJump:
+			state.chooseProxyJump(id)
+		}
+		editor.syncChoices()
+	}
+	state.modal = modalNewProxy
+	return true
 }
 
 // openProxyDialogForHost opens the route dialog on a chosen target. The host
@@ -428,6 +507,10 @@ func (state *State) clickProxyDialog(id gfx.ID) {
 	case hitProxyDialogClose, hitProxyDialogCancel:
 		state.closeProxyDialog()
 		state.status = state.messages.StatusEditCanceled
+	case hitProxyDialogNewTarget:
+		state.openHostFromProxyDialog(proxyRoleTarget)
+	case hitProxyDialogNewJump:
+		state.openHostFromProxyDialog(proxyRoleJump)
 	case hitProxyDialogViaShell:
 		state.proxyEditor.viaShell = !state.proxyEditor.viaShell
 	case hitProxyDialogSubmit:
@@ -491,19 +574,6 @@ func (state *State) closeProxyDialog() {
 
 func (state *State) clickProxies(id gfx.ID) {
 	if state.activeSection != sectionProxies {
-		return
-	}
-	// 二次确认弹窗的处理
-	if state.modal == modalProxyDeleteConfirm {
-		switch id {
-		case hitProxyDeleteConfirmSubmit:
-			state.removeProxyByID(state.proxyPendingDeleteID)
-			state.modal = modalNone
-			state.proxyPendingDeleteID = 0
-		case hitProxyDeleteConfirmClose, hitProxyDeleteConfirmCancel:
-			state.modal = modalNone
-			state.proxyPendingDeleteID = 0
-		}
 		return
 	}
 	if state.modal == modalProxyBatchDeleteConfirm {
@@ -573,7 +643,7 @@ func (state *State) clickProxies(id gfx.ID) {
 		}
 	case id.Scope() == hitProxyRowDeleteList:
 		if index, ok := id.In(hitProxyRowDeleteList); ok {
-			state.openProxyDeleteConfirm(uint32(index))
+			state.openProxyDeleteConfirm(uint32(index), false)
 		}
 	case id.Scope() == hitProxyHubTabList:
 		if index, ok := id.In(hitProxyHubTabList); ok {
@@ -662,12 +732,37 @@ func (state *State) toggleSelectedProxy() {
 }
 
 // openProxyDeleteConfirm 打开单条路由删除确认弹窗
-func (state *State) openProxyDeleteConfirm(routeID uint32) {
+func (state *State) openProxyDeleteConfirm(routeID uint32, fromHostForm bool) {
 	if _, ok := state.proxyByID(routeID); !ok {
 		return
 	}
 	state.proxyPendingDeleteID = routeID
+	state.proxyDeleteFromForm = fromHostForm
 	state.modal = modalProxyDeleteConfirm
+}
+
+func (state *State) clickProxyDeleteConfirm(id gfx.ID) {
+	switch id {
+	case hitProxyDeleteConfirmSubmit:
+		state.removeProxyByID(state.proxyPendingDeleteID)
+		state.closeProxyDeleteConfirm(true)
+	case hitProxyDeleteConfirmClose, hitProxyDeleteConfirmCancel:
+		state.closeProxyDeleteConfirm(false)
+	}
+}
+
+func (state *State) closeProxyDeleteConfirm(removed bool) {
+	fromHostForm := state.proxyDeleteFromForm
+	state.proxyPendingDeleteID = 0
+	state.proxyDeleteFromForm = false
+	state.modal = modalNone
+	if fromHostForm {
+		if removed {
+			state.closeProxyDialog()
+		} else {
+			state.modal = modalNewProxy
+		}
+	}
 }
 
 // openProxyBatchDeleteConfirm 打开批量删除确认弹窗
@@ -803,7 +898,7 @@ func (state *State) proxyLabel(route proxyRecord) string {
 	return route.label
 }
 
-func (state *State) refreshProxy(route *proxyRecord) {
+func (state *State) refreshProxy(route *proxyRecord, routeIndex map[uint32]int) {
 	target, targetOK := state.hostByID(route.TargetID)
 	jump, jumpOK := state.hostByID(route.JumpID)
 	if !targetOK || !jumpOK {
@@ -812,7 +907,7 @@ func (state *State) refreshProxy(route *proxyRecord) {
 		route.hops = nil
 		return
 	}
-	chain, valid := state.proxyChain(target, false)
+	chain, valid := state.proxyChainIndexed(target, false, routeIndex)
 	if !valid || len(chain) == 0 {
 		route.label = ""
 		route.cells = [4]string{}
@@ -855,8 +950,12 @@ func (state *State) refreshProxy(route *proxyRecord) {
 }
 
 func (state *State) refreshProxies() {
+	// The routes changed, so what the open dialog's target picker must not offer
+	// is new: let its next paint build the set again.
+	state.proxyEditor.takenTargets = nil
+	routeIndex := state.proxyRouteIndexByTarget()
 	for index := range state.proxies {
-		state.refreshProxy(&state.proxies[index])
+		state.refreshProxy(&state.proxies[index], routeIndex)
 	}
 	state.refreshProxyCount()
 	state.refreshBastionHubs()
@@ -976,6 +1075,9 @@ func (state *State) batchAssociateProxies(jumpID uint32, targetIDs []uint32, ove
 		return 0, 0
 	}
 
+	routeIndex := state.proxyRouteIndexByTarget()
+	ancestors, jumpChainBroken := state.proxyJumpAncestors(jumpID, routeIndex)
+
 	for _, targetID := range targetIDs {
 		if targetID == jumpID {
 			continue
@@ -986,24 +1088,18 @@ func (state *State) batchAssociateProxies(jumpID uint32, targetIDs []uint32, ove
 		}
 
 		// 环路检查
-		if state.proxyWouldCycle(targetID, jumpID) {
+		if jumpChainBroken || ancestors[targetID] {
 			continue
 		}
 
 		// 检查目标是否已有路由
-		existingRoute, hasExisting := state.proxyRouteForTarget(targetID)
-		if hasExisting {
+		if existingIdx, hasExisting := routeIndex[targetID]; hasExisting {
 			if !overwrite {
 				continue
 			}
 			// 覆盖现有路由时仅更新跳板机，保留原有的 ViaShell 与 Relay 配置，避免静默清空造成断连
-			for i := range state.proxies {
-				if state.proxies[i].ID == existingRoute.ID {
-					state.proxies[i].JumpID = jumpID
-					updated++
-					break
-				}
-			}
+			state.proxies[existingIdx].JumpID = jumpID
+			updated++
 		} else {
 			// 新增跳板路由
 			route := proxyRecord{
@@ -1014,6 +1110,7 @@ func (state *State) batchAssociateProxies(jumpID uint32, targetIDs []uint32, ove
 				Relay:    relay,
 			}
 			state.nextProxyID++
+			routeIndex[targetID] = len(state.proxies)
 			state.proxies = append(state.proxies, route)
 			added++
 		}

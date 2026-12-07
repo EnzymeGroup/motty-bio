@@ -18,10 +18,10 @@ var (
 	hitSFTPHiddenToggle = tree.ID(sftpHits, "sftp-hidden-toggle")
 	hitSFTPHeaderMore   = tree.ID(sftpHits, "sftp-header-more")
 	hitSFTPHeaderFilter = tree.ID(sftpHits, "sftp-header-filter")
-	hitSFTPHeaderHidden = tree.ID(sftpHits, "sftp-header-hidden")
 	hitSFTPHeaderFollow = tree.ID(sftpHits, "sftp-header-follow")
 	hitSFTPHeaderEditor = tree.ID(sftpHits, "sftp-header-editor")
 	hitSFTPCoverage     = tree.ID(sftpHits, "sftp-local-coverage")
+	hitSFTPErrorCopy    = tree.ID(sftpHits, "sftp-error-copy")
 )
 
 const sftpFilterMaxRunes = 256
@@ -36,10 +36,24 @@ func (folder *sftpFolder) filterInputEditor() *text.Editor {
 	return &folder.filterEditor
 }
 
-func (folder *sftpFolder) clearFilter() {
-	folder.filterEditor = *text.NewEditor("")
+func (folder *sftpFolder) clearFilter() { folder.setFilter("") }
+
+// setFilter puts a query in the folder's filter.
+func (folder *sftpFolder) setFilter(query string) {
+	folder.filterEditor = *text.NewEditor(query)
 	folder.filterEditor.Restrict(sftpFilterRune, sftpFilterMaxRunes)
 	folder.filterReady = true
+}
+
+// leaveFilter drops the query when another folder is shown. A query narrows
+// the folder it was typed in, so whichever way the next folder is reached (a
+// double-click on a match, the path bar, back, up, or the paired side following
+// along) it starts with all of its entries; a reread of the same folder keeps
+// the query (#1827). The field stays where it was, empty.
+func (folder *sftpFolder) leaveFilter() {
+	if folder.filterInputEditor().String() != "" {
+		folder.clearFilter()
+	}
 }
 
 // selectFilterQuery selects the whole filter, so the Find shortcut's next
@@ -49,8 +63,8 @@ func (folder *sftpFolder) selectFilterQuery() {
 	editor.SetSelection(text.Range{Start: 0, End: editor.RuneCount()})
 }
 
-// SFTPInput resolves the native editor used by the current side's file filter.
-// The callback derives visible rows after each text-system mutation.
+// SFTPInput resolves the sidebar's inline name and filter editors.
+// The filter callback derives visible rows after each text-system mutation.
 func (state *State) SFTPInput(context app.TextInputContext) *app.TextInput {
 	session, localID, ok := state.decodePaneHit(context.ID)
 	if ok {
@@ -58,10 +72,16 @@ func (state *State) SFTPInput(context app.TextInputContext) *app.TextInput {
 	} else {
 		session, ok = state.sessionByIDPointer(state.activeSessionID)
 	}
-	if !ok || context.ID != hitSFTPFilter || session.files == nil || state.activeSection != sectionTerminal || state.modal != modalNone {
+	if !ok || session.files == nil || state.activeSection != sectionTerminal || state.modal != modalNone {
 		return nil
 	}
 	view := session.files
+	if context.ID == hitSFTPInlineRename && view.rename != nil {
+		return &view.rename.input
+	}
+	if context.ID != hitSFTPFilter {
+		return nil
+	}
 	local := view.local
 	folder := view.active()
 	if !folder.filterOpen || view.dialog != sftpDialogNone || view.editPath != "" {
@@ -103,6 +123,25 @@ func (state *State) applySFTPFilterText(view *sftpView, folder *sftpFolder, even
 	return next
 }
 
+// rememberSFTPShowHidden stores the visibility a pane was just left with, so
+// the next pane of that side opens the same way. The server and this computer's
+// panes keep their own choice: their defaults differ, and each pane's menu
+// controls only that pane.
+func (state *State) rememberSFTPShowHidden(local, show bool) {
+	if local {
+		if state.sftpLocalShowHidden == show {
+			return
+		}
+		state.sftpLocalShowHidden = show
+	} else {
+		if state.sftpShowHidden == show {
+			return
+		}
+		state.sftpShowHidden = show
+	}
+	state.save()
+}
+
 func (state *State) clickSFTPFilter(view *sftpView, id gfx.ID) bool {
 	folder := view.active()
 	switch id {
@@ -117,6 +156,7 @@ func (state *State) clickSFTPFilter(view *sftpView, id gfx.ID) bool {
 	case hitSFTPHiddenToggle:
 		folder.rememberSelection()
 		folder.showHidden = !folder.showHidden
+		state.rememberSFTPShowHidden(view.local, folder.showHidden)
 		state.applySFTPFilter(view, folder, false)
 		return true
 	case hitSFTPSearchToggle:
@@ -178,10 +218,10 @@ func (state *State) sftpFilterShortcut(target gfx.ID) (gfx.EventResult, bool) {
 			session, local, ok = panelSession, target, true
 		}
 	}
-	if !ok || local != hitSFTPFilter && local.Scope() != hitSFTPEntryList && !session.files.active().onListRow(local) {
+	if !ok || session.files == nil || state.activeSection != sectionTerminal || state.modal != modalNone || session.files.editPath != "" || session.files.dialog != sftpDialogNone {
 		return gfx.EventResult{}, false
 	}
-	if session.files == nil || state.activeSection != sectionTerminal || state.modal != modalNone || session.files.editPath != "" || session.files.dialog != sftpDialogNone {
+	if local != hitSFTPFilter && local.Scope() != hitSFTPEntryList && !session.files.active().onListRow(local) {
 		return gfx.EventResult{}, false
 	}
 	active := session.files.active()
@@ -203,7 +243,7 @@ func (state *State) declareSFTPFilterField(c ui.C, folder *sftpFolder, id gfx.ID
 	if folder.deep {
 		placeholder = messages.FilesSearchPlaceholder
 	}
-	field := ui.TextFieldID(c, id, &folder.filterUI, messages.FilesFilterLabel, placeholder).
+	field := ui.TextField(c, &folder.filterUI, messages.FilesFilterLabel, placeholder, ui.WithID(id)).
 		Icon(lucideIcons[iconSearch])
 	if folder.filterInputEditor().String() != "" {
 		field = field.Action(lucideIcons[iconClose], messages.FilesFilterClear)
@@ -255,7 +295,7 @@ func (state *State) applySFTPFilter(view *sftpView, folder *sftpFolder, clearSel
 				continue
 			}
 		} else {
-			start, end, ok := sftpFilterMatch(row.entry.Name, query)
+			start, end, ok := sftpFilterMatch(row.filenameLabel(), query)
 			if row.hidden && !folder.showHidden {
 				folder.hiddenMatch = folder.hiddenMatch || ok
 				continue

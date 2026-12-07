@@ -5,10 +5,11 @@ import (
 	"fmt"
 	"strings"
 
+	layoutcore "motty/internal/workspace"
+
 	"github.com/vivaui/viva/gfx"
 	"github.com/vivaui/viva/text"
 	"github.com/vivaui/viva/ui"
-	layoutcore "motty/internal/workspace"
 )
 
 var (
@@ -22,24 +23,24 @@ var (
 // workspaceSave is the small dialog that turns one running temporary workspace
 // into a reusable template. The workspace remains open after saving.
 type workspaceSave struct {
-	workspace layoutcore.WorkspaceID
-	layout    layoutcore.LayoutSpec
-	name      text.Editor
-	error     string
+	workspace      layoutcore.WorkspaceID
+	layout         layoutcore.LayoutSpec
+	name           text.Editor
+	error          string
+	errorSelection ui.TextSelectionState // what the user selected of error, to copy it
 	// nameField is the page's handle on the same editor the dialog reads.
 	nameField ui.Field
 }
 
 func (state *State) openWorkspaceSave(workspace layoutcore.WorkspaceID) {
-	layout, temporary := state.temporaryWorkspaceLayouts[workspace]
-	if !temporary {
+	if _, temporary := state.temporaryWorkspaceLayouts[workspace]; !temporary {
 		return
 	}
 	index, ok := state.workspaceTab(workspace)
 	if !ok {
 		return
 	}
-	state.workspaceSave = workspaceSave{workspace: workspace, layout: layout}
+	state.workspaceSave = workspaceSave{workspace: workspace, layout: state.workspaceLayoutSpec(workspace)}
 	state.workspaceSave.nameField.Bind(&state.workspaceSave.name)
 	state.workspaceSave.name.Insert(state.tabBaseLabel(state.workspaceTabs[index]))
 	state.workspaceSave.name.SetSelection(text.Range{End: state.workspaceSave.name.RuneCount()})
@@ -56,7 +57,7 @@ func (state *State) clickWorkspaceSave(id gfx.ID) {
 }
 
 // submitWorkspaceSave records only terminal references, their current visual
-// order, and the temporary workspace's launch columns.
+// order, and the temporary workspace's live layout.
 func (state *State) submitWorkspaceSave() {
 	save := &state.workspaceSave
 	hostIDs, err := state.workspaceSaveHostCatalogIDs(save.workspace)
@@ -64,6 +65,7 @@ func (state *State) submitWorkspaceSave() {
 		save.error = state.workspaceSaveCompositionError(err)
 		return
 	}
+	save.layout = state.workspaceLayoutSpec(save.workspace)
 	template, err := NewWorkspaceTemplate(strings.TrimSpace(save.name.String()), hostIDs, save.layout)
 	if err != nil {
 		save.error = state.workspaceSaveTemplateError(err)
@@ -81,24 +83,27 @@ func (state *State) submitWorkspaceSave() {
 	previousTemplates := state.templates
 	previousSelected := state.selectedWorkspaceTemplateID
 	previousExpanded := state.workspaceLibraryExpanded
+	previousTemporaryLayout, hadTemporary := state.temporaryWorkspaceLayouts[save.workspace]
 	state.templates = append(state.templates, template)
 	state.selectedWorkspaceTemplateID = template.ID
 	state.workspaceLibraryExpanded = true
 	delete(state.temporaryWorkspaceLayouts, save.workspace)
-	previousBroadcast := state.broadcast
+	previousBroadcast := state.broadcastScope()
 	previousStatus := state.status
 	state.clearBroadcast()
 	state.status = state.messages.Tools.StatusBroadcastOff
 	previousSection := state.activeSection
-	state.activeSection = sectionWorkspaces
+	state.setActiveSection(sectionWorkspaces)
 	if !state.saveResult() {
 		state.templates = previousTemplates
 		state.selectedWorkspaceTemplateID = previousSelected
 		state.workspaceLibraryExpanded = previousExpanded
-		state.temporaryWorkspaceLayouts[save.workspace] = save.layout
-		state.broadcast = previousBroadcast
+		if hadTemporary {
+			state.temporaryWorkspaceLayouts[save.workspace] = previousTemporaryLayout
+		}
+		state.restoreBroadcast(previousBroadcast)
 		state.status = previousStatus
-		state.activeSection = previousSection
+		state.setActiveSection(previousSection)
 		save.error = state.messages.WorkspaceSaveFailed
 		return
 	}
@@ -164,7 +169,7 @@ func (state *State) workspaceSaveHostCatalogIDs(workspace layoutcore.WorkspaceID
 	if len(hostIDs) == 0 {
 		return nil, ErrWorkspaceTemplateHosts
 	}
-	if len(hostIDs) > maxWorkspaceTemplateHosts {
+	if len(hostIDs) > state.workspacePanes() {
 		return nil, ErrWorkspaceTemplateHosts
 	}
 	return hostIDs, nil
@@ -203,11 +208,13 @@ func (state *State) declareWorkspaceSave(c ui.C) {
 			ui.Column(c).Height(62).Children(func() {
 				ui.Text(c, messages.WorkspaceDraftName).FontSize(metrics.FontSizeM).Weight(gfx.WeightMedium).
 					Color(theme.Foreground).LineHeight(metrics.FontSizeM + 4).Ellipsis()
-				ui.TextFieldID(c, hitWorkspaceSaveName, &save.nameField, messages.WorkspaceDraftName, messages.WorkspaceDraftNamePlaceholder).
+				ui.TextField(c, &save.nameField, messages.WorkspaceDraftName, messages.WorkspaceDraftNamePlaceholder, ui.WithID(hitWorkspaceSaveName)).
 					Height(metrics.ControlHeight).MarginSides(gap, 0, 0, 0)
 				if save.error != "" {
-					ui.Text(c, save.error).FontSize(metrics.FontSizeM).Color(theme.Danger).
-						LineHeight(metrics.FontSizeM+7).MarginSides(gap, 0, 0, 0)
+					ui.TextSelectionArea(c, &save.errorSelection).Children(func() {
+						ui.Text(c, save.error).FontSize(metrics.FontSizeM).Color(theme.Danger).
+							LineHeight(metrics.FontSizeM+7).MarginSides(gap, 0, 0, 0)
+					})
 				}
 			})
 		})

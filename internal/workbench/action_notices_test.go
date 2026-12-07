@@ -30,14 +30,11 @@ func TestCreationButtonsFollowEachPagesNeed(t *testing.T) {
 			_, o := newWorld(t)
 			s := newTestState(t, o)
 			s.hosts = nil
-			sshHosts, desktops := 0, 0
+			sshHosts := 0
 			for i, protocol := range protocols {
 				s.hosts = append(s.hosts, Host{ID: uint32(i + 1), Protocol: protocol})
 				if protocol == protocolSSH {
 					sshHosts++
-				}
-				if (Host{Protocol: protocol}).isDesktop() {
-					desktops++
 				}
 			}
 			for _, page := range []struct {
@@ -49,10 +46,10 @@ func TestCreationButtonsFollowEachPagesNeed(t *testing.T) {
 				canvas, _ := paintedTexts(s)
 				want := sshHosts >= page.minimum
 				if page.section == sectionProxies {
-					// A route signs in to an SSH jump; its target may be that
-					// SSH host (a second SSH host is then the jump) or a remote
-					// desktop (the jump alone is enough).
-					want = sshHosts >= 2 || sshHosts >= 1 && desktops >= 1
+					// A route is its own record, not a pair of saved hosts
+					// (decision 0031): the dialog opens with no host at all and
+					// names what it still needs, so the button is always usable.
+					want = true
 				}
 				buttons := 0
 				for _, hit := range canvas.Hits() {
@@ -105,7 +102,6 @@ func TestMissingActionPrerequisitesHaveVisibleFeedback(t *testing.T) {
 				s.hosts[i].Protocol = protocolVNC
 			}
 		}, (*State).openForwardDialog, func(s *State) string { return s.messages.ErrForwardHostRequired }},
-		{"proxy/one SSH host", func(s *State) { s.hosts = s.hosts[:1] }, (*State).openProxyDialog, func(s *State) string { return s.messages.ErrProxyHostsRequired }},
 		{"snippet/no terminal", nil, func(s *State) { s.sendSnippet(0) }, func(s *State) string { return s.messages.Tools.StatusSnippetNoTerminal }},
 		{"snippet/from page", nil, func(s *State) {
 			s.snippets.list = []snippet{{Name: "list", Command: "ls"}}
@@ -173,7 +169,7 @@ func TestForegroundPickerFailuresUseTheSFTPToastQueue(t *testing.T) {
 	for _, test := range []struct {
 		name string
 		run  func(*State)
-	}{{"SSH import", (*State).importSSHConfig}, {"session import", func(s *State) { s.importSessions(sessionimport.Xshell) }}, {"catalog import", (*State).importHostCatalog}, {"catalog export", (*State).exportHostCatalog}, {"key import", (*State).importKeys}, {"backup restore", (*State).openRestoreBackup}, {"diagnostics export", (*State).openExportDiagnostics}, {"output export", func(s *State) {
+	}{{"SSH import", (*State).importSSHConfig}, {"session import", func(s *State) { s.importSessions(sessionimport.Xshell) }}, {"catalog import", (*State).importHostCatalog}, {"catalog export", func(s *State) { s.exportHostCatalog(); s.Click(hitFormBack) }}, {"key import", (*State).importKeys}, {"backup restore", (*State).openRestoreBackup}, {"diagnostics export", (*State).openExportDiagnostics}, {"output export", func(s *State) {
 		session := &Session{term: newTerminal(80, 24)}
 		session.term.write([]byte("output"))
 		s.saveTerminalOutput(session)
@@ -204,7 +200,7 @@ func TestForegroundPickerFailuresUseTheSFTPToastQueue(t *testing.T) {
 }
 
 func TestCanceledPickersAndValidDialogsDoNotShowWarning(t *testing.T) {
-	for _, run := range []func(*State){(*State).importKeys, (*State).importHostCatalog, (*State).exportHostCatalog, (*State).importSSHConfig, func(s *State) { s.importSessions(sessionimport.Xshell) }, (*State).openRestoreBackup, (*State).openExportDiagnostics} {
+	for _, run := range []func(*State){(*State).importKeys, (*State).importHostCatalog, func(s *State) { s.exportHostCatalog(); s.Click(hitFormBack) }, (*State).importSSHConfig, func(s *State) { s.importSessions(sessionimport.Xshell) }, (*State).openRestoreBackup, (*State).openExportDiagnostics} {
 		_, o := newWorld(t)
 		o.OpenFiles = func(app.OpenFileOptions) ([]string, error) { return nil, app.ErrCanceled }
 		o.SaveFile = func(app.SaveFileOptions) (string, error) { return "", app.ErrCanceled }

@@ -19,16 +19,17 @@ import (
 var formDialogHits = tree.Feature("form-dialog")
 
 var (
-	hitFormFieldList = tree.Sub(formDialogHits, tree.Name("form-field"))
-	hitFormSubmit    = tree.ID(formDialogHits, "form-submit")
-	hitFormTest      = tree.ID(formDialogHits, "form-test")
-	hitFormBack      = tree.ID(formDialogHits, "form-back")
-	hitFormCancel    = tree.ID(formDialogHits, "form-cancel")
-	hitFormClose     = tree.ID(formDialogHits, "form-close")
-	hitFormCheckbox  = tree.ID(formDialogHits, "form-checkbox")
+	hitFormFieldList  = tree.Sub(formDialogHits, tree.Name("form-field"))
+	hitFormSubmit     = tree.ID(formDialogHits, "form-submit")
+	hitFormTest       = tree.ID(formDialogHits, "form-test")
+	hitFormBack       = tree.ID(formDialogHits, "form-back")
+	hitFormCancel     = tree.ID(formDialogHits, "form-cancel")
+	hitFormClose      = tree.ID(formDialogHits, "form-close")
+	hitFormCheckbox   = tree.ID(formDialogHits, "form-checkbox")
+	hitFormFieldCheck = tree.Sub(formDialogHits, tree.Name("form-field-check"))
 )
 
-const maxFormFields = 5
+const maxFormFields = 8
 
 // formTextareaHeight is the height of a multiline field's slot, its title
 // included: about seven rows of text under the title.
@@ -44,12 +45,14 @@ type formField struct {
 	editor             text.Editor
 	// pageField and pageBound are the page field declared over the editor; row is its
 	// labelled row and shown reveals a secret one. A multiline field is a page text
-	// area, area, bound to the same editor.
+	// area, area, bound to the same editor; reveal is, for a secret one, the words
+	// of the button that shows and hides its text.
 	pageField ui.Field
 	pageBound bool
 	row       ui.FormFieldState
 	shown     bool
 	area      dialogArea
+	reveal    secretWords
 }
 
 // formDialog is the open form. run is called when the user submits: it returns
@@ -74,9 +77,12 @@ type formDialog struct {
 	// the label, explanation and saved value; other forms have no checkbox.
 	checkLabel, checkDescription string
 	checked                      bool
+	batchEdit                    bool
+	selectedFields               [maxFormFields]bool
 	fields                       [maxFormFields]formField
 	count                        int
 	dialogError                  string
+	dialogErrorSelection         ui.TextSelectionState // what the user selected of dialogError, to copy it
 	run                          func(*State, *formDialog) string
 	// cancel, if set, runs instead of closing when the user cancels; a form that
 	// stands between two screens uses it to go back.
@@ -140,6 +146,13 @@ func (state *State) formEditor(hit gfx.ID) *text.Editor {
 }
 
 func (state *State) clickForm(id gfx.ID) {
+	if id.Scope() == hitFormFieldCheck && state.form.batchEdit {
+		index := item(id)
+		if index >= 0 && index < state.form.count {
+			state.form.selectedFields[index] = !state.form.selectedFields[index]
+		}
+		return
+	}
 	switch id {
 	case hitFormCheckbox:
 		if state.form.checkLabel != "" {
@@ -230,6 +243,9 @@ func (state *State) submitForm() {
 // bodyHeight is the dialog body's height: its fields and consent box. The error
 // under them, if any, adds its wrapped lines (formProblemHeight).
 func (form *formDialog) bodyHeight(theme *base.Theme) float32 {
+	if form.batchEdit {
+		return float32((form.count+1)/2) * batchEditFieldHeight(theme)
+	}
 	height := float32(0)
 	for index := 0; index < form.count; index++ {
 		height += form.slotHeight(theme, index)
@@ -292,6 +308,9 @@ func (state *State) declareFormDialog(c ui.C) {
 	if form.count > 0 {
 		initial = hitFormFieldList.At(0)
 	}
+	if form.batchEdit {
+		initial = hitFormFieldCheck.At(0)
+	}
 	viewport := dialogViewport(c)
 	bodyHeight := form.bodyHeight(c.Theme()) + state.formProblemHeight(c.Canvas(), form.formProblem())
 	height := dialogContentHeight(c.Canvas(), *c.Theme(), viewport, formWidth, form.description, bodyHeight)
@@ -330,16 +349,12 @@ func (state *State) declareFormDialogBody(c ui.C) {
 	form := &state.form
 	column := ui.Column(c).Fill().PadSides(4, 4, 0, 4)
 	column.Children(func() {
-		for index := 0; index < form.count; index++ {
-			field := &form.fields[index]
-			if field.multiline {
-				height := form.slotHeight(c.Theme(), index) - 4
-				ui.Column(c).Height(height).Shrink(0).MarginSides(0, 0, 4, 0).Children(func() {
-					field.area.declare(c, hitFormFieldList.At(index), &field.editor, field.label, field.placeholder, height)
-				})
-			} else {
-				state.declareFormField(c, index)
-			}
+		if form.batchEdit {
+			ui.Scroll(c).Grow(1).MinHeight(0).FillWidth().Scrollbars().Children(func() {
+				state.declareHostBatchEditFields(c)
+			})
+		} else {
+			state.declareFormFields(c)
 		}
 		if form.checkLabel != "" {
 			ui.Column(c).Height(72).Gap(2).PadSides(8, 0, 4, 0).Children(func() {
@@ -356,6 +371,24 @@ func (state *State) declareFormDialogBody(c ui.C) {
 	})
 }
 
+// declareFormFields declares the form's fields, each in the slot slotHeight
+// reserves for it. Every surface that shows a form declares them here, so a field
+// is the same labelled row wherever the form opens.
+func (state *State) declareFormFields(c ui.C) {
+	form := &state.form
+	for index := 0; index < form.count; index++ {
+		field := &form.fields[index]
+		if field.multiline {
+			height := form.slotHeight(c.Theme(), index) - 4
+			ui.Column(c).Height(height).Shrink(0).MarginSides(0, 0, 4, 0).Children(func() {
+				field.area.declare(c, state, hitFormFieldList.At(index), &field.editor, field.label, field.placeholder, height, field.reveal)
+			})
+		} else {
+			state.declareFormField(c, index)
+		}
+	}
+}
+
 // declareFormField declares a single-line field i of the form: a labelled row around a page
 // text bound to the field's editor. A secret one has a button that reveals it.
 func (state *State) declareFormField(c ui.C, i int) {
@@ -366,7 +399,7 @@ func (state *State) declareFormField(c ui.C, i int) {
 	}
 	field.pageField.Secure = field.secure && !field.shown
 	ui.FormField(c, &field.row, field.label).FillWidth().Height(dialogRowHeight(c.Theme())).Children(func() {
-		box := ui.TextFieldID(c, hitFormFieldList.At(i), &field.pageField, field.label, field.placeholder)
+		box := ui.TextField(c, &field.pageField, field.label, field.placeholder, ui.WithID(hitFormFieldList.At(i)))
 		if field.secure {
 			icon, name := lucideIcons[iconEye], m.ShowSecret
 			if field.shown {

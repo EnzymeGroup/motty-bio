@@ -115,35 +115,6 @@ func TestApprovalScopeNewConversationStartsFromTheSetting(t *testing.T) {
 	}
 }
 
-func TestApprovalScopeChipWaitsForRunningWork(t *testing.T) {
-	state := agentPanel(t)
-	approvalFixture(state, risk.High, false)
-	canvas, _ := paintAt(state, panelWide)
-	if !panelHit(t, canvas, hitAIAutoScope).Disabled {
-		t.Fatal("chip is live while an approval waits")
-	}
-	state.Click(hitAIAutoScope)
-	if state.ai.panel.autoMenu {
-		t.Fatal("menu opened while an approval waits")
-	}
-	state.ai.approvals = nil
-	state.ai.run = &aiRun{cancel: func() {}, open: -1}
-	defer func() { state.ai.run = nil }()
-	canvas, _ = paintAt(state, panelWide)
-	if !panelHit(t, canvas, hitAIAutoScope).Disabled {
-		t.Fatal("chip is live while a request runs")
-	}
-	state.Click(hitAIAutoScope)
-	if state.ai.panel.autoMenu {
-		t.Fatal("menu opened while a request runs")
-	}
-	state.ai.run = nil
-	canvas, _ = paintAt(state, panelWide)
-	if panelHit(t, canvas, hitAIAutoScope).Disabled {
-		t.Error("chip stayed disabled after the request ended")
-	}
-}
-
 func TestApprovalScopeMenuKeysChooseAndClose(t *testing.T) {
 	state := agentPanel(t)
 	paintAt(state, panelWide)

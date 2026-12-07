@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"runtime"
 	"slices"
 	"strconv"
@@ -14,6 +15,7 @@ import (
 	"github.com/vivaui/viva/components"
 	"github.com/vivaui/viva/gfx"
 	"github.com/vivaui/viva/ui"
+	"motty/internal/netclient"
 	"motty/internal/update"
 )
 
@@ -40,7 +42,9 @@ var (
 
 var (
 	hitSettingsLoginToggle       = tree.ID(launchHits, "settings-login")
+	hitSettingsTrayIconToggle    = tree.ID(launchHits, "settings-tray-icon")
 	hitSettingsUpdateCheck       = tree.ID(launchHits, "settings-update-check")
+	hitSettingsUpdateDirectRetry = tree.ID(launchHits, "settings-update-direct-retry")
 	hitSettingsUpdateDownload    = tree.ID(launchHits, "settings-update-download")
 	hitUpdateNoticeAction        = tree.ID(launchHits, "update-notice-action")
 	hitUpdateToolbar             = tree.ID(launchHits, "update-toolbar")
@@ -87,7 +91,7 @@ func launchText(args []string) (text string, link bool) {
 		strings.HasPrefix(lower, "sftp://") || strings.HasPrefix(lower, "rdp://") ||
 		strings.HasPrefix(lower, "vnc://") || strings.HasPrefix(lower, "rdp+ssh://") ||
 		strings.HasPrefix(lower, "vnc+ssh://") || strings.HasPrefix(lower, "xshell://") ||
-		strings.HasPrefix(lower, "xftp://")
+		strings.HasPrefix(lower, "xftp://") || strings.HasPrefix(lower, "jms://")
 	return text, link
 }
 
@@ -98,6 +102,9 @@ func (state *State) Launch(args []string) {
 	args = append([]string(nil), args...)
 	state.aiPost(func(state *State) {
 		state.launchBacklog = append(state.launchBacklog, args)
+		if state.appAccessBlocked() && state.options.Raise != nil && !slices.Contains(args, "--background") {
+			state.options.Raise()
+		}
 		state.runLaunches()
 	})
 }
@@ -116,20 +123,49 @@ func (state *State) afterEvent(result *gfx.EventResult) {
 // runLaunches starts the requests that came in, one at a time, while no dialog
 // is in the way. It reports whether it started any.
 func (state *State) runLaunches() bool {
-	ran := len(state.launchBacklog) > 0 && state.launchReady()
+	ran := false
+	if request := state.options.InitialLocalTerminal; request != nil && !state.restorePending && state.launchReady() {
+		state.options.InitialLocalTerminal = nil
+		if !state.elevated {
+			state.openInitialLocalTerminal(*request)
+		}
+		ran = true
+	}
 	for len(state.launchBacklog) > 0 && state.launchReady() {
 		args := state.launchBacklog[0]
 		state.launchBacklog = slices.Delete(state.launchBacklog, 0, 1)
 		state.openLaunch(args)
+		ran = true
 	}
 	return ran
 }
 
 func (state *State) launchReady() bool {
-	return state.modal == modalNone && state.knownHosts.action == knownHostsActionNone
+	return !state.appAccessBlocked() && state.modal == modalNone && state.knownHosts.action == knownHostsActionNone
 }
 
 func (state *State) openLaunch(args []string) {
+	if request, ok := ParseLocalTerminalLaunch(args); ok {
+		if state.elevated || state.options.NewLocalTerminalWindow == nil {
+			return
+		}
+		if request.ReuseWindow {
+			if state.options.Raise != nil {
+				state.options.Raise()
+			}
+			state.openInitialLocalTerminal(request)
+		} else if err := state.options.NewLocalTerminalWindow(request); err != nil {
+			state.showActionFailure(state.messages.NewWindow, err, state.messages.ActionFeedback.NewWindowFailed)
+		}
+		return
+	}
+	if shell, ok := ParseElevatedTerminal(args); ok && state.elevated {
+		if state.options.Raise != nil {
+			state.options.Raise()
+		}
+		state.openElevatedShell(shell)
+		return
+	}
 	if path, ok := xshellLaunchPath(args); ok {
 		if state.options.Raise != nil {
 			state.options.Raise()
@@ -142,6 +178,21 @@ func (state *State) openLaunch(args []string) {
 			state.options.Raise()
 		}
 		state.openMarkdownFiles(paths)
+		return
+	}
+	if dirs, ok := directoryLaunchPaths(args); ok {
+		if state.elevated {
+			return
+		}
+		if !slices.Contains(args, "--background") && state.options.Raise != nil {
+			state.options.Raise()
+		}
+		for _, dir := range dirs {
+			state.openInitialLocalTerminal(LocalTerminalLaunch{
+				Directory:   dir,
+				ReuseWindow: true,
+			})
+		}
 		return
 	}
 	text, link := launchText(args)
@@ -160,10 +211,14 @@ func (state *State) openLaunch(args []string) {
 	}
 	parsed, err := parseConnection(text)
 	if err != nil {
-		state.activeSection = sectionHosts
-		if errors.Is(err, errUnsupportedLink) {
+		state.setActiveSection(sectionHosts)
+		var jmsProtocol jmsProtocolError
+		switch {
+		case errors.Is(err, errUnsupportedLink):
 			state.status = state.messages.Tools.LaunchFTPUnsupported
-		} else {
+		case errors.As(err, &jmsProtocol):
+			state.status = fmt.Sprintf(state.messages.Tools.LaunchJMSUnsupportedFmt, strings.ToUpper(jmsProtocol.protocol))
+		default:
 			state.status = fmt.Sprintf(state.messages.ErrBadTargetFmt, redactLaunchText(text))
 		}
 		return
@@ -181,7 +236,12 @@ func (state *State) openLaunch(args []string) {
 func (state *State) launchDescription() string {
 	target := state.launchTarget
 	where := net.JoinHostPort(target.host, strconv.Itoa(int(target.port)))
-	if target.user != "" {
+	switch {
+	case target.label != "":
+		// A named link logs in with a token account, not a name the user
+		// would recognize: name what it opens and where it connects.
+		where = target.label + " (" + where + ")"
+	case target.user != "":
 		where = target.user + "@" + where
 	}
 	if target.files {
@@ -217,9 +277,16 @@ func (state *State) launchKey(event gfx.KeyEvent) (gfx.EventResult, bool) {
 func (state *State) declareLaunchDialog(c ui.C) {
 	m := state.messages
 	viewport := dialogViewport(c)
-	lines := 3
+	// The warnings take the lines their words wrap to at the body's width,
+	// measured the way they are drawn, so the dialog has no empty band under
+	// them in a language whose sentences are short.
+	probe := dialogContentRect(c.Canvas(), *c.Theme(), viewport, 520, state.launchDescription(), 0)
+	width := max(probe.Body.Width, 1)
+	var scratch [3]string
+	lines := len(c.Canvas().WrapLines(scratch[:0], m.Tools.LaunchWarning, metrics.FontSizeS, gfx.WeightRegular, width, 3))
 	if state.launchTarget.password != "" {
-		lines += 3 // the link carries a password, and that is worth saying
+		// The link carries a password, and that is worth saying.
+		lines += len(c.Canvas().WrapLines(scratch[:0], m.Tools.LaunchPasswordWarning, metrics.FontSizeS, gfx.WeightRegular, width, 3))
 	}
 	height := dialogContentHeight(c.Canvas(), *c.Theme(), viewport, 520, state.launchDescription(), float32(lines*18))
 	dialog := ui.Dialog(c, ui.DialogSpec{
@@ -279,7 +346,9 @@ const (
 )
 
 type updateState struct {
-	checking bool
+	checking    bool
+	proxyFailed bool
+	direct      bool
 	// source is where checks and downloads go: the official mirror or the CNB
 	// copy. It belongs to this computer, like the check itself.
 	source update.Source
@@ -310,7 +379,13 @@ func (state *State) settingsLoginEnabled() bool {
 // paintLoginSetting is the start-at-login row, in the first group of the page.
 func (state *State) paintLoginSetting(page *settingsPage) {
 	m := state.messages.Tools
-	page.toggleRow(m.GeneralLogin, m.GeneralLoginDescription, state.loginOn, hitSettingsLoginToggle)
+	page.toggleRow(m.GeneralLogin, "", state.loginOn, hitSettingsLoginToggle)
+}
+
+// paintTrayIconSetting is the status-area icon row, under start at login.
+func (state *State) paintTrayIconSetting(page *settingsPage) {
+	m := state.messages.Tools
+	page.toggleRow(m.GeneralTrayIcon, m.GeneralTrayIconDescription, !state.trayIconOff, hitSettingsTrayIconToggle)
 }
 
 // paintUpdateRows declares the update controls as rows of a settings card. They
@@ -324,6 +399,9 @@ func (state *State) paintUpdateRows(page *settingsPage) {
 		description = state.update.text
 	}
 	actions := []components.ButtonAction{{ID: hitSettingsUpdateCheck, Label: m.GeneralUpdateCheck, Variant: components.ButtonOutline, Disabled: state.update.checking}}
+	if state.update.proxyFailed && !state.update.checking {
+		actions = append(actions, components.ButtonAction{ID: hitSettingsUpdateDirectRetry, Label: m.GeneralUpdateDirectRetry, Variant: components.ButtonOutline})
+	}
 	if state.update.available {
 		label := m.GeneralUpdateDownload
 		if state.canInstallUpdate() {
@@ -356,6 +434,12 @@ func (state *State) clickLaunchSettings(id gfx.ID) bool {
 		} else {
 			state.loginOn = want
 		}
+	case hitSettingsTrayIconToggle:
+		state.trayIconOff = !state.trayIconOff
+		if state.options.SetTrayIcon != nil {
+			state.options.SetTrayIcon(!state.trayIconOff)
+		}
+		state.save()
 	case hitSettingsUpdateStartToggle:
 		state.updateAtStart = !state.updateAtStart
 		if state.updateAtStart {
@@ -366,6 +450,8 @@ func (state *State) clickLaunchSettings(id gfx.ID) bool {
 		state.save()
 	case hitSettingsUpdateCheck:
 		state.checkForUpdates(true)
+	case hitSettingsUpdateDirectRetry:
+		state.checkForUpdatesDirect(true)
 	case hitSettingsDiagnostics:
 		state.openExportDiagnostics()
 	case hitUpdateNoticeAction, hitUpdateToolbar:
@@ -391,7 +477,8 @@ func (state *State) updateIndicatorVisible() bool {
 // announceUpdate tells the user a version is available without a dialog.
 func (state *State) announceUpdate(version string) {
 	m := state.messages.Tools
-	state.fileNotices.showAction(fmt.Sprintf(m.UpdateAvailableFmt, version), m.UpdateNoticeDetail, components.ToastInfo, hitUpdateNoticeAction, m.UpdateNoticeAction)
+	state.fileNotices.showAction(fileNotice{title: fmt.Sprintf(m.UpdateAvailableFmt, version), detail: m.UpdateNoticeDetail,
+		kind: components.ToastInfo, action: hitUpdateNoticeAction, actionLabel: m.UpdateNoticeAction})
 	if state.options.Invalidate != nil {
 		state.options.Invalidate()
 	}
@@ -436,6 +523,14 @@ func (state *State) stopUpdateCheck() {
 }
 
 func (state *State) checkForUpdates(asked bool) {
+	state.checkForUpdatesWithClient(asked, false)
+}
+
+func (state *State) checkForUpdatesDirect(asked bool) {
+	state.checkForUpdatesWithClient(asked, true)
+}
+
+func (state *State) checkForUpdatesWithClient(asked bool, direct bool) {
 	if state.update.checking {
 		return
 	}
@@ -445,20 +540,24 @@ func (state *State) checkForUpdates(asked bool) {
 	if asked {
 		state.update.text = state.messages.Tools.UpdateChecking
 	}
+	var client *http.Client
+	if direct {
+		client = netclient.DirectClient(30 * time.Second)
+	}
 	check := state.options.CheckUpdate
 	if check == nil {
 		pkg := update.PackageArchive
 		if state.options.Updater != nil {
 			pkg = state.options.Updater.Package()
 		}
-		check = func() (update.Release, error) {
+		check = func(client *http.Client) (update.Release, error) {
 			ctx, cancel := context.WithTimeout(context.Background(), update.CheckBudget)
 			defer cancel()
-			return update.CheckPackageFrom(ctx, nil, runtime.GOOS, updateArch(), pkg, state.update.source)
+			return update.CheckPackageFrom(ctx, client, runtime.GOOS, updateArch(), pkg, state.update.source)
 		}
 	}
 	go func() {
-		release, err := check()
+		release, err := check(client)
 		state.aiPost(func(state *State) {
 			if state.closed || serial != state.update.checkSerial {
 				return // the window is gone, or the source changed under it
@@ -467,18 +566,30 @@ func (state *State) checkForUpdates(asked bool) {
 			m := state.messages.Tools
 			switch {
 			case errors.Is(err, update.ErrNoRelease):
+				state.update.proxyFailed = false
+				state.update.direct = false
 				if asked {
 					state.update.text = m.UpdateNoReleaseText
 				} else {
 					state.update.text = ""
 				}
 			case err != nil:
+				// The retry bypasses the proxy, so it is offered only beside a
+				// failure the user asked about and can read, never after a
+				// silent startup check.
+				state.update.direct = false
+				state.update.proxyFailed = asked && netclient.IsProxyFailure(err)
 				if asked {
 					state.update.text = fmt.Sprintf(m.UpdateFailedFmt, err)
+					if state.update.proxyFailed {
+						state.update.text += " " + m.GeneralUpdateDirectRetryNote
+					}
 				} else {
 					state.update.text = ""
 				}
 			case update.Newer(update.CurrentVersion(), release.Version):
+				state.update.proxyFailed = false
+				state.update.direct = direct
 				state.update.release, state.update.available = release, true
 				state.update.notes = updateNotes{text: release.Notes}
 				state.update.text = fmt.Sprintf(m.UpdateAvailableFmt, release.Version)
@@ -499,6 +610,8 @@ func (state *State) checkForUpdates(asked bool) {
 					state.announceUpdate(release.Version)
 				}
 			default:
+				state.update.proxyFailed = false
+				state.update.direct = false
 				state.update.available = false
 				if asked {
 					state.update.text = fmt.Sprintf(m.UpdateLatestFmt, update.CurrentVersion())
@@ -523,6 +636,8 @@ func (state *State) changeUpdateSource() {
 	inDialog := state.modal == modalUpdate
 	state.update.checkSerial++
 	state.update.checking = false
+	state.update.proxyFailed = false
+	state.update.direct = false
 	state.update.available = false
 	state.update.release = update.Release{}
 	state.update.offer = false
@@ -554,6 +669,10 @@ func protocolName(protocol hostProtocol) string {
 		return "VNC"
 	case protocolRDP:
 		return "RDP"
+	case protocolWSL:
+		return "WSL"
+	case protocolADB:
+		return "ADB"
 	}
 	return "SSH"
 }

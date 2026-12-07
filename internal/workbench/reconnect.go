@@ -62,6 +62,10 @@ func reconnectTerminalError(err error) bool {
 }
 
 func (state *State) cancelReconnect(session *Session) {
+	if session.reconnectStop != nil {
+		session.reconnectStop()
+		session.reconnectStop = nil
+	}
 	if session.reconnectPending {
 		state.reconnectWaiters--
 	}
@@ -71,6 +75,7 @@ func (state *State) cancelReconnect(session *Session) {
 	session.reconnectExhausted = false
 	session.reconnectText = ""
 	session.reconnectSecond = 0
+	state.clearRevivingForwardsForSession(session.ID)
 }
 
 func (state *State) queueReconnect(session *Session) bool {
@@ -79,6 +84,10 @@ func (state *State) queueReconnect(session *Session) bool {
 	}
 	next := session.reconnectAttempt + 1
 	if !state.connectionReconnect.permits(next) {
+		if session.reconnectStop != nil {
+			session.reconnectStop()
+			session.reconnectStop = nil
+		}
 		session.reconnectPending = false
 		session.reconnectDue = 0
 		session.reconnectExhausted = session.reconnectAttempt > 0
@@ -86,14 +95,19 @@ func (state *State) queueReconnect(session *Session) bool {
 		state.recordConnectionEvent(session, connectionEventReconnectStopped, "")
 		return false
 	}
+	delay := reconnectDelay(next)
 	session.reconnectAttempt = next
-	session.reconnectDue = state.now() + reconnectDelay(next)
+	session.reconnectDue = state.now() + delay
 	session.reconnectPending = true
 	state.reconnectWaiters++
 	session.reconnectExhausted = false
 	session.reconnectText = ""
 	session.showLog = false
 	state.recordConnectionEvent(session, connectionEventReconnectWaiting, "")
+	if session.reconnectStop != nil {
+		session.reconnectStop()
+	}
+	session.reconnectStop = state.scheduleWake(delay)
 	return true
 }
 
@@ -135,6 +149,20 @@ func (state *State) updateReconnect(session *Session, status sshconn.Status) {
 	}
 }
 
+func (state *State) takeDueReconnect(session *Session, now time.Duration) bool {
+	if !session.reconnectPending || now < session.reconnectDue {
+		return false
+	}
+	if session.reconnectStop != nil {
+		session.reconnectStop()
+		session.reconnectStop = nil
+	}
+	session.reconnectPending = false
+	state.reconnectWaiters--
+	session.reconnectDue = 0
+	return true
+}
+
 func (state *State) advanceReconnects() {
 	if state.reconnectWaiters == 0 {
 		return
@@ -142,13 +170,17 @@ func (state *State) advanceReconnects() {
 	now := state.now()
 	for index := range state.sessions {
 		session := &state.sessions[index]
-		if !session.reconnectPending || now < session.reconnectDue {
+		if state.takeDueReconnect(session, now) {
+			state.startConnectionMode(session, session.host, true)
+		}
+	}
+	for _, w := range state.sftpWindows {
+		if w == nil || w.closed || !w.ownsConnection {
 			continue
 		}
-		session.reconnectPending = false
-		state.reconnectWaiters--
-		session.reconnectDue = 0
-		state.startConnectionMode(session, session.host, true)
+		if state.takeDueReconnect(&w.session, now) {
+			w.dialOwned(true)
+		}
 	}
 }
 
@@ -161,9 +193,15 @@ func (state *State) requestReconnectFrames(canvas *gfx.Canvas) {
 		}
 		canvas.RequestFrameIn(max(session.reconnectDue-now, time.Millisecond))
 	}
+	for _, w := range state.sftpWindows {
+		if w == nil || w.closed || !w.ownsConnection || !w.session.reconnectPending {
+			continue
+		}
+		canvas.RequestFrameIn(max(w.session.reconnectDue-now, time.Millisecond))
+	}
 	// A tunnel waiting for its own retry is a waiter too, even when no tab is.
 	for _, tunnel := range state.forwardTunnels {
-		if tunnel.retryDue == 0 {
+		if !tunnel.retryPending {
 			continue
 		}
 		canvas.RequestFrameIn(max(tunnel.retryDue-now, time.Millisecond))
@@ -200,24 +238,40 @@ func (state *State) setReconnectPolicy(policy reconnectPolicy) bool {
 	return true
 }
 
+func (state *State) applySessionReconnectPolicy(session *Session, policy reconnectPolicy) {
+	if policy == reconnectOff {
+		state.cancelReconnect(session)
+		return
+	}
+	if policy == reconnectThree && session.reconnectAttempt >= 3 && session.reconnectPending {
+		if session.reconnectStop != nil {
+			session.reconnectStop()
+			session.reconnectStop = nil
+		}
+		session.reconnectPending = false
+		state.reconnectWaiters--
+		session.reconnectDue = 0
+		session.reconnectExhausted = true
+		session.reconnectText = ""
+	}
+}
+
 // applyReconnectPolicy applies the policy the page's choice already wrote.
 func (state *State) applyReconnectPolicy() {
 	policy := state.connectionReconnect
 	for index := range state.sessions {
-		session := &state.sessions[index]
-		if policy == reconnectOff {
-			state.cancelReconnect(session)
-			continue
-		}
-		if policy == reconnectThree && session.reconnectAttempt >= 3 && session.reconnectPending {
-			session.reconnectPending = false
-			state.reconnectWaiters--
-			session.reconnectDue = 0
-			session.reconnectExhausted = true
-			session.reconnectText = ""
+		state.applySessionReconnectPolicy(&state.sessions[index], policy)
+	}
+	for _, w := range state.sftpWindows {
+		if w != nil && !w.closed && w.ownsConnection {
+			state.applySessionReconnectPolicy(&w.session, policy)
 		}
 	}
 	// Forwards that waited for a retry this change took away stop now.
+	if policy == reconnectOff {
+		state.clearAllRevivingForwards()
+	}
 	state.releaseWaitingForwards()
 	state.settleForwardTunnelReconnects()
+	state.syncLinkWatch()
 }

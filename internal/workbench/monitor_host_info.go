@@ -30,7 +30,11 @@ func (state *State) monitorHostInfo(session *Session) [3]string {
 	if !session.isLocal() && session.host.isSSH() && session.role == sshconn.EndpointTarget && session.endpoint.User != "" {
 		user = session.endpoint.User
 	}
-	fields := [3]string{session.host.Label, session.host.Address, user}
+	address := session.host.Address
+	if distro := session.wslDistro(); distro != "" && session.HostID != localHostID {
+		address = distro
+	}
+	fields := [3]string{session.host.Label, address, user}
 	for i := range fields {
 		if fields[i] == "" {
 			fields[i] = "—"
@@ -94,10 +98,10 @@ func (state *State) paintHostInfoText(canvas *gfx.Canvas, b gfx.Rect, session *S
 					background := colors.surface
 					if canvas.Hovered() == ids[i] || canvas.Pressed() == ids[i] {
 						background = state.pal.surfaceSoft
-						canvas.Rounded(bounds, 4, background)
+						canvas.Rounded(bounds, cornerPx(4), background)
 					}
 					if canvas.FocusVisible() == ids[i] {
-						canvas.RoundedBorder(bounds, 4, 1, colors.cpu, background)
+						canvas.RoundedBorder(bounds, cornerPx(4), 1, state.pal.focus, background)
 					}
 					textBounds = bounds.Inset(gfx.Insets{Left: 4, Right: 4})
 					color = colors.cpu

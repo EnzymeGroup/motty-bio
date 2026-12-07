@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"path"
 	"path/filepath"
 	"strings"
 	"unicode/utf8"
@@ -11,6 +12,8 @@ import (
 	"github.com/vivaui/viva/app"
 	"github.com/vivaui/viva/components"
 	"github.com/vivaui/viva/gfx"
+	"github.com/vivaui/viva/keymap"
+	"github.com/vivaui/viva/text"
 	"github.com/vivaui/viva/ui"
 	"motty/internal/filecontent"
 )
@@ -41,6 +44,7 @@ var (
 	hitDocumentConfirmUpload = tree.ID(documentHits, "confirm-upload")
 	hitDocumentUploadConfirm = tree.ID(documentHits, "upload-confirm")
 	hitDocumentLocation      = tree.ID(documentHits, "location")
+	hitDocumentPath          = tree.ID(documentHits, "path")
 	hitDocumentStatus        = tree.ID(documentHits, "status")
 	hitDocumentDiffScroll    = tree.ID(documentHits, "diff-scroll-v")
 	hitDocumentDiffScrollX   = tree.ID(documentHits, "diff-scroll-h")
@@ -120,7 +124,7 @@ func (d *fileDocument) paint(canvas *gfx.Canvas, size gfx.Size) {
 		d.ui.editorBounds = d.ui.contentBox.Rect()
 		d.paintCodeEditor(canvas, theme, d.ui.contentBox.Rect())
 	}
-	d.notices.paint(canvas, theme, gfx.Rect{Width: size.Width, Height: size.Height})
+	d.notices.paintAt(canvas, theme, gfx.Rect{Width: size.Width, Height: size.Height}, d.owner.toastPlacement.position())
 	d.ui.tooltip.Paint(canvas, theme, gfx.Rect{Width: size.Width, Height: size.Height}, components.TooltipOptions{Layer: tooltipLayer, SideOffset: tooltipGap}, components.HoverTooltipDelay)
 }
 
@@ -128,7 +132,7 @@ func (d *fileDocument) paint(canvas *gfx.Canvas, size gfx.Size) {
 // one page while the manager paints, else the document's own.
 func (d *fileDocument) windowPage() *ui.Page {
 	if d.owner.fileWindows.painting {
-		return d.owner.fileWindows.editPage(&d.owner.theme)
+		return d.owner.fileWindows.editPage(&d.owner.theme, &d.owner.editMenu)
 	}
 	return d.documentPage()
 }
@@ -149,10 +153,14 @@ func (d *fileDocument) declareEditWindow(c ui.C) {
 				d.owner.fileWindows.declareTabsSection(c, bounds.Width)
 				ui.Divider(c).Background(theme.Border)
 			}
+			d.declareLocationRow(c)
 			if d.problem != "" {
 				ui.Paragraph(c, d.problem, 4).FontSize(theme.Metrics.FontSizeS).Color(theme.Danger).LineHeight(18)
 			}
-			d.ui.contentBox = ui.Slot(c).Grow(1).MinHeight(64)
+			ui.Column(c).FillWidth().Grow(1).MinHeight(64).Pad(1).Radius(radius.control).
+				Border(1, d.owner.pal.line).Background(d.owner.pal.surface).Children(func() {
+				d.ui.contentBox = ui.Slot(c).Grow(1).MinHeight(64).FillWidth()
+			})
 			ui.Row(c).Height(32).Gap(8).Items(ui.Center).Children(func() {
 				showEditorControls := d.image == nil && !d.showingPreview() && !d.isReadOnlyPreview()
 				if showEditorControls {
@@ -184,6 +192,9 @@ func (d *fileDocument) declareEditWindow(c ui.C) {
 					d.pageButton(c, "open-external", hitDocumentOpenExternal, m.OpenExternal).Small().Outline()
 				}
 				if showEditorControls && d.ready {
+					if d.canFormatConfig() {
+						d.pageButton(c, "format", hitDocumentFormat, d.owner.messages.CodeEditor.Format).Small().Outline().Disabled(!d.canEditCode())
+					}
 					wrap := d.owner.messages.CodeEditor.WrapOn
 					if d.edit.noWrap {
 						wrap = d.owner.messages.CodeEditor.WrapOff
@@ -213,6 +224,35 @@ func (d *fileDocument) declareEditWindow(c ui.C) {
 	// A note that could not be saved asks in this window too, not only in the
 	// workbench window behind it.
 	d.owner.declareNoteExit(c)
+}
+
+// locationFolder is the folder the document is in, which is what the location
+// row shows: the file's own name is the window title, so cutting a long folder
+// at its end never hides the name. The whole path stays in the row's hint.
+func (d *fileDocument) locationFolder() string {
+	dir := path.Dir(filepath.ToSlash(d.location))
+	if d.local {
+		dir = filepath.Dir(d.location)
+	}
+	if dir == "." || dir == "" {
+		return d.location
+	}
+	return dir
+}
+
+// declareLocationRow declares a single-line row with the folder of the active
+// document above the editor, so the path reads without hovering.
+func (d *fileDocument) declareLocationRow(c ui.C) {
+	if d.location == "" {
+		return
+	}
+	theme := d.owner.Theme()
+	folder := d.locationFolder()
+	ui.Row(c).FillWidth().Height(20).Shrink(0).Items(ui.Center).Children(func() {
+		ui.Text(c, folder).FontSize(theme.Metrics.FontSizeS).Color(theme.MutedForeground).
+			Ellipsis().LineHeight(20).Grow(1).
+			HitWith(hitDocumentPath, folder, gfx.HitOptions{Role: gfx.RoleGroup, SkipFocus: true, Hint: d.location})
+	})
 }
 
 // declareEncoding declares the footer's encoding select: a label and the page's
@@ -381,7 +421,7 @@ func (d *fileDocument) comparisonPage() *ui.Page {
 	if uiState.page == nil {
 		uiState.compareView = d.declareComparisonWindow
 		uiState.page = ui.NewPage(ui.PageConfig{
-			Tree: &tree, Root: fmt.Sprintf("file-comparison-%d", fileWindowPageSeq.Add(1)), Theme: &d.owner.theme, View: uiState.compareView,
+			Tree: &tree, Root: fmt.Sprintf("file-comparison-%d", fileWindowPageSeq.Add(1)), Theme: &d.owner.theme, EditMenu: &d.owner.editMenu, View: uiState.compareView,
 		})
 	}
 	return uiState.page
@@ -411,7 +451,10 @@ func (d *fileDocument) declareComparisonWindow(c ui.C) {
 			if d.comparison.result.Stats.Coarse {
 				ui.Text(c, m.CompareCoarse).FontSize(theme.Metrics.FontSizeS).Color(d.owner.pal.warning).Ellipsis()
 			}
-			uiState.contentBox = ui.Slot(c).Grow(1).MinHeight(64)
+			ui.Column(c).FillWidth().Grow(1).MinHeight(64).Pad(1).Radius(radius.control).
+				Border(1, d.owner.pal.line).Background(d.owner.pal.surface).Children(func() {
+				uiState.contentBox = ui.Slot(c).Grow(1).MinHeight(64).FillWidth()
+			})
 			ui.Row(c).Height(32).Gap(8).Items(ui.Center).Children(func() {
 				d.declareFooterProgress(c)
 				status := d.comparisonStatus()
@@ -791,6 +834,9 @@ func (d *fileDocument) key(event gfx.KeyEvent) gfx.EventResult {
 	if d.showingPreview() {
 		return gfx.EventResult{}
 	}
+	if result, ok := d.clipboardShortcut(event, false); ok {
+		return result
+	}
 	if result, ok := d.codeKey(event); ok {
 		return result
 	}
@@ -808,6 +854,9 @@ func (d *fileDocument) comparisonKey(event gfx.KeyEvent) gfx.EventResult {
 			return handled
 		}
 		return gfx.EventResult{}
+	}
+	if result, ok := d.clipboardShortcut(event, true); ok {
+		return result
 	}
 	if event.Target == hitDocumentInput {
 		if command, ok := components.CodeEditorCommandForKey(event); ok && d.ready && !d.busy && command.Apply(&d.editor) {
@@ -831,6 +880,72 @@ func (d *fileDocument) comparisonKey(event gfx.KeyEvent) gfx.EventResult {
 	return gfx.EventResult{}
 }
 
+func (d *fileDocument) clipboardEditor(target gfx.ID) *text.Editor {
+	switch target {
+	case hitDocumentInput:
+		return &d.editor
+	case hitDocumentFind:
+		return &d.edit.find.Query
+	case hitDocumentReplace:
+		return &d.edit.find.Replacement
+	case hitDocumentGoTo:
+		return &d.edit.goEditor
+	default:
+		return nil
+	}
+}
+
+// clipboardShortcut handles copy and paste for the document's editor and its
+// find, replace and go-to fields. comparison selects the diff view's input and
+// caret reveal instead of the code editor's.
+func (d *fileDocument) clipboardShortcut(event gfx.KeyEvent, comparison bool) (gfx.EventResult, bool) {
+	if d.owner == nil || event.Release {
+		return gfx.EventResult{}, false
+	}
+	chord, ok := keymap.FromEvent(event)
+	if !ok {
+		return gfx.EventResult{}, false
+	}
+	action := d.owner.shortcuts.actionFor(chord)
+	if action != shortcutPaste && action != shortcutCopy {
+		return gfx.EventResult{}, false
+	}
+	if event.Repeat {
+		return gfx.EventResult{Handled: true}, true
+	}
+	context := app.TextInputContext{ID: event.Target}
+	input := d.textInput(context)
+	if comparison {
+		input = d.comparisonTextInput(context)
+	}
+	if input != nil {
+		if action == shortcutPaste {
+			if d.owner.options.ClipboardText != nil && input.OnEvent != nil {
+				value, err := d.owner.options.ClipboardText()
+				if err == nil && value != "" {
+					_, _ = input.OnEvent(app.TextEvent{Kind: app.TextPaste, Text: value})
+					if event.Target == hitDocumentInput {
+						if comparison {
+							d.comparison.ui.diff.RevealCaret(d.editor.String(), d.editor.ByteOffset(d.editor.Caret()))
+						} else {
+							d.ui.code.Reveal(d.editor.ByteOffset(d.editor.Caret()))
+						}
+					}
+					return gfx.EventResult{Handled: true, Repaint: true}, true
+				}
+			}
+			return gfx.EventResult{Handled: true}, true
+		}
+		if selected := editorSelectedText(d.clipboardEditor(event.Target)); selected != "" {
+			return gfx.EventResult{Handled: true, ClipboardText: selected}, true
+		}
+		return gfx.EventResult{Handled: true}, true
+	}
+	// Focus is outside any text input of this file window: consume copy/paste
+	// so the menu bar fallback never forwards it to the main terminal window.
+	return gfx.EventResult{Handled: true}, true
+}
+
 func (d *fileDocument) shortcut(event gfx.KeyEvent) gfx.EventResult {
 	if d.owner.noteExit != nil {
 		return gfx.EventResult{Handled: true, Repaint: true}
@@ -839,6 +954,9 @@ func (d *fileDocument) shortcut(event gfx.KeyEvent) gfx.EventResult {
 		return d.noteWindowShortcut(event)
 	}
 
+	if result, ok := d.clipboardShortcut(event, false); ok {
+		return result
+	}
 	if event.Modifiers&(gfx.ModifierControl|gfx.ModifierMeta) == 0 || event.Release {
 		return gfx.EventResult{}
 	}
@@ -861,7 +979,13 @@ func (d *fileDocument) shortcut(event gfx.KeyEvent) gfx.EventResult {
 }
 
 func (d *fileDocument) comparisonShortcut(event gfx.KeyEvent) gfx.EventResult {
-	if event.Modifiers&(gfx.ModifierControl|gfx.ModifierMeta) == 0 || event.Release || !d.comparison.active {
+	if event.Release || !d.comparison.active {
+		return gfx.EventResult{}
+	}
+	if result, ok := d.clipboardShortcut(event, true); ok {
+		return result
+	}
+	if event.Modifiers&(gfx.ModifierControl|gfx.ModifierMeta) == 0 {
 		return gfx.EventResult{}
 	}
 	if command, ok := components.CodeEditorCommandForKey(event); ok && event.Target == hitDocumentInput && d.ready && !d.busy && !d.comparison.confirm && command.Apply(&d.editor) {
@@ -899,8 +1023,12 @@ func (d *fileDocument) scroll(event gfx.ScrollEvent) gfx.EventResult {
 		if event.Modifiers&(gfx.ModifierControl|gfx.ModifierMeta) != 0 {
 			d.zoom(float32(math.Pow(1.0015, float64(-event.DeltaY))))
 		} else {
-			d.ui.pan.X -= event.DeltaX
-			d.ui.pan.Y -= event.DeltaY
+			dx, dy := event.DeltaX, event.DeltaY
+			if event.Pages != 0 {
+				dx, dy = event.StepXIn(1, d.ui.imageBounds.Width), event.StepYIn(1, d.ui.imageBounds.Height)
+			}
+			d.ui.pan.X -= dx
+			d.ui.pan.Y -= dy
 			width := float32(d.image.Width) * d.ui.imageGeometry.Scale
 			height := float32(d.image.Height) * d.ui.imageGeometry.Scale
 			x, y := max((width-d.ui.imageBounds.Width)/2, 0), max((height-d.ui.imageBounds.Height)/2, 0)

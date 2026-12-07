@@ -266,6 +266,8 @@ func (state *State) failureLine(session *Session) string {
 		return m.ConnCanceled
 	case errors.Is(err, sshconn.ErrTooManyAuthAttempts):
 		return m.ConnTooManyAuthAttempts
+	case errors.Is(err, sshconn.ErrAuthFailed) && session.agentErr != nil:
+		return m.ConnAgentNoKey
 	case errors.Is(err, sshconn.ErrAuthFailed):
 		return m.ConnAuthFailed
 	}
@@ -284,11 +286,12 @@ const (
 	cardFooter = float32(64)
 
 	// While a connection is being made the title's ellipsis bounces, and the
-	// rail eases to each new stage. One frame per connectionSignalStep keeps both
-	// smooth; nothing asks for frames once they settle or the user prefers
-	// reduced motion.
+	// rail eases to each new stage. Both ask for the next frame at display
+	// cadence (RequestFrame). A fixed 16ms wait is applied after the present
+	// on a display that blocks there, so the rail runs late and only looks
+	// smooth while pointer motion asks for frames of its own. Nothing asks
+	// once they settle or the user prefers reduced motion.
 	connectionDotsPeriod = 1200 * time.Millisecond
-	connectionSignalStep = 16 * time.Millisecond
 
 	// The reason for a failure sits in a tinted box of up to failureLines lines.
 	failureLines  = 3
@@ -353,6 +356,8 @@ type sessionPaneUI struct {
 	fullscreenColor         gfx.Color
 	fullscreenHint          string
 	fullscreenBarDraw       func(*ui.DrawContext)
+	fullscreenMarkerDraw    func(*ui.DrawContext)
+	fullscreenMarkerOpacity float32
 }
 
 // declareSessionPane declares a session the terminal control does not show: its
@@ -412,7 +417,7 @@ func (state *State) paintConnectionDetails(canvas *gfx.Canvas, session *Session)
 	}
 	if step == stepActive && !canvas.ReduceMotion() {
 		paintBouncingDots(canvas, s.dots.Rect(), pal.muted)
-		canvas.RequestFrameIn(connectionSignalStep)
+		canvas.RequestFrame()
 	}
 	// A shell that stays silent hands the window over to the terminal.
 	if t := session.term; t != nil && t.shell != nil {
@@ -518,7 +523,7 @@ func (state *State) declareConnectionBody(c ui.C, session *Session, frame gfx.Re
 		// The card is a stack so its edge is a layer of its own: a border drawn by
 		// the content column would take a pixel from the layout.
 		ui.Stack(c).Width(width).Shrink(0).Children(func() {
-			ui.Column(c).Fill().Background(pal.surface).Radius(18).Border(1, cardEdge)
+			ui.Column(c).Fill().Background(pal.surface).Radius(cornerPx(18)).Border(1, cardEdge)
 			ui.Column(c).PadX(cardPad).Children(func() {
 				ui.Row(c).Height(headerHeight).Shrink(0).PadSides(avatarTop, 0, 0, 0).Gap(16).Children(func() {
 					s.avatar = ui.Slot(c).Size(avatarSize, avatarSize).Shrink(0)
@@ -532,8 +537,8 @@ func (state *State) declareConnectionBody(c ui.C, session *Session, frame gfx.Re
 					// There is no journey left to draw: the rail says nothing once
 					// the connection has ended, so the panel gives its width to the
 					// result instead, with the time it took on the other edge.
-					ui.Stack(c).Height(failureHeight).Shrink(0).Background(panelFill).Radius(14).Children(func() {
-						ui.Column(c).Fill().Background(ending).Radius(14)
+					ui.Stack(c).Height(failureHeight).Shrink(0).Background(panelFill).Radius(cornerPx(14)).Children(func() {
+						ui.Column(c).Fill().Background(ending).Radius(cornerPx(14))
 						ui.Row(c).Fill().PadSides(16, 16, 16, 16).Gap(12).Items(ui.Center).Children(func() {
 							s.failing = ui.Slot(c).Size(20, 20).Shrink(0)
 							ui.Column(c).Grow(1).Justify(ui.Center).Gap(3).Children(func() {
@@ -546,8 +551,8 @@ func (state *State) declareConnectionBody(c ui.C, session *Session, frame gfx.Re
 						})
 					})
 				} else {
-					ui.Stack(c).Height(statusHeight).Shrink(0).Background(panelFill).Radius(14).Children(func() {
-						ui.Column(c).Fill().Background(ending).Radius(14)
+					ui.Stack(c).Height(statusHeight).Shrink(0).Background(panelFill).Radius(cornerPx(14)).Children(func() {
+						ui.Column(c).Fill().Background(ending).Radius(cornerPx(14))
 						s.track = ui.Slot(c).Height(46).FillWidth().MarginSides(12, 18, 0, 18)
 						s.track.Children(func() {
 							ui.Row(c).Fill().Items(ui.Center).Children(func() {
@@ -611,6 +616,9 @@ func (state *State) declareConnectionBody(c ui.C, session *Session, frame gfx.Re
 							addButton(hitConnExport, m.ConnExportLog, components.ButtonGhost)
 						}
 						addButton(hitConnClose, m.ConnClose, components.ButtonOutline)
+						if session.host.Protocol == protocolADB {
+							addButton(hitConnMirror, m.Tools.ADBMirror, components.ButtonOutline)
+						}
 						if failed && canForgetServerIdentity(session) {
 							addButton(hitConnForget, m.HostKeyForget, components.ButtonOutline)
 						}
@@ -790,7 +798,7 @@ func (state *State) easeRail(canvas *gfx.Canvas, session *Session, step stepStat
 		return
 	}
 	session.railShown = session.railFrom + (target-session.railFrom)*progress*progress*(3-2*progress)
-	canvas.RequestFrameIn(connectionSignalStep)
+	canvas.RequestFrame()
 }
 
 // connectionRailDuration is how long the ball takes to its new place.
@@ -883,6 +891,11 @@ func (state *State) declareRestoredSessionBody(c ui.C, session *Session, area gf
 				addButton(hitConnClose, messages.ConnClose, components.ButtonOutline)
 				ui.Kbd(c, closeHint...).MarginSides(10, 0, -(10 + hintHeight), 0)
 			})
+			if session.host.Protocol == protocolADB {
+				ui.Column(c).Items(ui.Center).Children(func() {
+					addButton(hitConnMirror, messages.Tools.ADBMirror, components.ButtonOutline)
+				})
+			}
 			ui.Column(c).Items(ui.Center).Children(func() {
 				addButton(hitConnRetry, messages.SessionReconnect, components.ButtonDefault)
 				ui.Kbd(c, connectHint...).MarginSides(10, 0, -(10 + hintHeight), 0)
@@ -932,6 +945,11 @@ func (state *State) clickConnection(id gfx.ID) {
 		session.showLog = false
 	case hitConnClose:
 		state.closeSession(session.ID)
+		state.leaveClosedTerminalOnly()
+	case hitConnMirror:
+		if session.host.Protocol == protocolADB {
+			state.launchADBMirror(session.host)
+		}
 	case hitConnRetry:
 		if state.canReconnect(session) {
 			state.reconnect(session)
@@ -958,7 +976,7 @@ func (state *State) clickConnection(id gfx.ID) {
 // paintSessionBadge is the machine's badge, the one its row in the host list has:
 // its system, or the icon chosen for it. A local shell has the terminal.
 func (state *State) paintSessionBadge(canvas *gfx.Canvas, session *Session, bounds gfx.Rect) {
-	if session.isLocal() {
+	if session.HostID == localHostID {
 		canvas.Rounded(bounds, bounds.Width*0.24, state.pal.accentSoft)
 		paintIcon(canvas, iconTerminal, insetRect(bounds, 0.24), state.pal.accent)
 		return

@@ -11,12 +11,13 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/vivaui/viva/gfx"
-	"github.com/vivaui/viva/text"
-	"github.com/vivaui/viva/ui"
 	"motty/internal/monitoring"
 	"motty/internal/remotestats"
 	"motty/internal/sshconn"
+
+	"github.com/vivaui/viva/gfx"
+	"github.com/vivaui/viva/text"
+	"github.com/vivaui/viva/ui"
 )
 
 var dashboardHits = tree.Feature("monitor-dashboard")
@@ -54,6 +55,8 @@ var (
 var hitDashboardViewList = tree.Sub(dashboardHits, tree.Name("host-view"))
 var hitDashboardSimpleViewList = tree.Sub(dashboardHits, tree.Name("simple-view"))
 var hitDashboardSudoList = tree.Sub(dashboardHits, tree.Name("sudo"))
+var hitDashboardSimpleDivider = tree.ID(dashboardHits, "simple-divider")
+var hitDashboardHostLabel = tree.Sub(dashboardHits, tree.Name("host-label"))
 var dashboardIntervals = [...]int{2, 5, 10, 30, 60}
 
 // dashboardIntervalIcons is the refresh globe every interval choice shows.
@@ -74,6 +77,7 @@ type dashboardEditor struct {
 	queryField                    ui.Field
 	selected                      []string
 	error                         string
+	errorSelection                ui.TextSelectionState // what the user selected of error, to copy it
 	scroll, scrollSynced, content float32
 	bounds                        gfx.Rect
 	fromHosts                     bool
@@ -85,6 +89,7 @@ type dashboardEditor struct {
 	orderModeChoice               int
 	groupChoice                   int
 	groupChoices                  []int
+	picker                        dashboardPicker
 	orderList                     ui.ListState
 	orderSelected                 []string
 	orderKeys                     map[string]int
@@ -114,6 +119,15 @@ type dashboardState struct {
 	modeChoice      int
 	intervalChoice  int
 	retentionChoice int
+	// The simple view's host column: its width once the user drags the
+	// divider, the drag's pointer offset, the header's painted origin and a
+	// double click waiting for the next paint to measure the names.
+	simpleHost       float32
+	simpleChosen     bool
+	simpleFitPending bool
+	simpleDragging   bool
+	simpleGrab       float32
+	simpleHead       gfx.Rect
 	// visible reports whether the dashboard is the page the window last
 	// painted, so a background panel does not repaint the window from another
 	// section. Paint writes it; collector goroutines read it.
@@ -140,7 +154,9 @@ func (d *dashboardState) panelDefinitions() []monitoring.Panel {
 	return panels
 }
 
-func dashboardHostEligible(h Host) bool { return h.isSSH() && !h.mosh() && h.ID != localHostID }
+func dashboardHostEligible(h Host) bool {
+	return h.isSSH() && !h.bootTerminal() && !h.interactiveOnly() && h.ID != localHostID
+}
 
 func (s *State) dashboardPanel() *monitoring.Panel {
 	for i := range s.dashboard.panels {
@@ -150,14 +166,7 @@ func (s *State) dashboardPanel() *monitoring.Panel {
 	}
 	return nil
 }
-func (s *State) dashboardHost(id string) (Host, bool) {
-	for _, h := range s.hosts {
-		if h.CatalogID == id {
-			return h, true
-		}
-	}
-	return Host{}, false
-}
+func (s *State) dashboardHost(id string) (Host, bool) { return s.hostByCatalogID(id) }
 
 func (s *State) reconcileDashboard() {
 	d := &s.dashboard
@@ -239,8 +248,10 @@ func (s *State) connectDashboardSource(source *dashboardSource) {
 	v.phase = sshconn.PhaseConnecting
 	v.version = 0
 	v.answered = 0
-	v.otpSent = false
+	v.otpSent = nil
 	v.attempt = 0
+	v.round = 0
+	v.passwordSaveChoice = false
 	v.questions = nil
 	v.err = nil
 	v.pendingSecretName = ""
@@ -327,7 +338,7 @@ func (s *State) pumpDashboard() {
 		}
 		status := v.conn.Status()
 		if status.Version != v.version || status.Phase != v.phase {
-			v.version, v.phase, v.attempt = status.Version, status.Phase, status.Attempt
+			v.version, v.phase, v.attempt, v.round = status.Version, status.Phase, status.Attempt, status.Round
 			v.hostKey, v.questions, v.identity = status.HostKey, status.Questions, status.IdentityPath
 			v.role, v.err = status.EndpointRole, status.Err
 			if status.Endpoint.Host != "" {
@@ -376,7 +387,9 @@ func (s *State) pumpDashboard() {
 				}
 				source.collecting = 0
 				state := monitoring.Failed
-				if errors.Is(err, remotestats.ErrUnsupported) {
+				gatewayRefused := source.session.unprobedGateway() &&
+					(errors.Is(err, remotestats.ErrMalformed) || errors.Is(err, remotestats.ErrStalled) || errors.Is(err, remotestats.ErrEnded))
+				if errors.Is(err, remotestats.ErrUnsupported) || errors.Is(err, sshconn.ErrCommandRefused) || gatewayRefused {
 					state = monitoring.Unsupported
 				}
 				s.dashboard.engine.SetStatus(id, state)
@@ -391,7 +404,7 @@ func (s *State) pumpDashboard() {
 
 func (s *State) startDashboardCollector(id string, source *dashboardSource) {
 	system := source.session.host.System
-	if !monitorSupported(system) {
+	if !monitorSupported(system) || source.session.interactiveOnlySession() {
 		source.blocked = true
 		s.dashboard.engine.SetStatus(id, monitoring.Unsupported)
 		return
@@ -520,7 +533,7 @@ func (s *State) submitDashboard() {
 	}
 	d.active = p.ID
 	if e.fromHosts {
-		s.activeSection = sectionDashboard
+		s.setActiveSection(sectionDashboard)
 	}
 	d.search = text.Editor{}
 	d.scroll = 0
@@ -617,7 +630,7 @@ func (s *State) clickDashboard(id gfx.ID) bool {
 			s.showNextPrompt()
 		case id.Scope() == hitDashboardHostList:
 			h, ok := s.hostByID(uint32(item(id)))
-			if ok && h.isSSH() && !h.mosh() && h.ID != localHostID {
+			if ok && dashboardHostEligible(h) {
 				d.editor.orderMode = hostOrderManual
 				if slices.Contains(d.editor.selected, h.CatalogID) {
 					d.editor.selected = slices.DeleteFunc(d.editor.selected, func(v string) bool { return v == h.CatalogID })
@@ -629,7 +642,7 @@ func (s *State) clickDashboard(id gfx.ID) bool {
 		return true
 	}
 	if id == hitDashboard && s.modal == modalNone {
-		s.activeSection = sectionDashboard
+		s.setActiveSection(sectionDashboard)
 		s.save()
 		return true
 	}

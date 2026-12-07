@@ -11,12 +11,14 @@ import (
 	"strings"
 	"time"
 
+	"motty/internal/i18n"
+
 	"github.com/vivaui/viva/app"
 	"github.com/vivaui/viva/components"
 	"github.com/vivaui/viva/gfx"
 	"github.com/vivaui/viva/markdown"
 	"github.com/vivaui/viva/text"
-	"motty/internal/i18n"
+	"github.com/vivaui/viva/ui"
 )
 
 type savedNoteView struct {
@@ -104,6 +106,7 @@ type notesUI struct {
 	query                                   text.Editor
 	sideAll                                 bool
 	error                                   string
+	errorSelection                          ui.TextSelectionState // what the user selected of error, to copy it
 	saveDetail                              string
 	code                                    components.CodeEditor
 	doc                                     markdown.Document
@@ -197,7 +200,10 @@ func (s *State) noteViewEditor(n *notesUI, id gfx.ID, activate bool) *text.Edito
 		if id == hitNoteSearch {
 			return &s.noteSidebarState().content.query
 		}
-		return nil
+		// The panel edits the note it shows; the library's page is not on screen.
+		if n != &s.noteSidebarState().content {
+			return nil
+		}
 	}
 	if !s.notesVisible() || n.confirm != "" {
 		return nil
@@ -324,6 +330,48 @@ func (s *State) flushNoteBuffer(id string, buffer *noteDraft) bool {
 	return true
 }
 func mustNoteJSON(v any) json.RawMessage { b, _ := json.Marshal(v); return b }
+
+// addNote appends an empty note and opens it in the view that asked for it:
+// the library selects it, the panel beside the terminals shows it without
+// moving the library's selection. Both focus its title so the next keystroke
+// names it, and the panel starts a new note in source mode because there is
+// nothing to preview yet.
+//
+// The panel shows the active host's notes unless the user asked for all of
+// them, so a note written there while it does belongs to that host: it is
+// linked to it, and stays in the list it was written in. Only a terminal with
+// no saved host, whose notes the filter could never show, shows all of them.
+func (s *State) addNote(n *notesUI) {
+	if !s.flushNoteDraft() {
+		return
+	}
+	now := s.options.WallNow().UTC().Format(time.RFC3339Nano)
+	entry := savedNote{Revision: noteID(), ID: noteID(), Folder: n.folder, Order: len(s.notes.list), Created: now, Updated: now}
+	if n != &s.notes && !n.sideAll {
+		if host, ok := s.noteSidebarHost(); ok {
+			entry.Tags = []string{encodeNoteHost(host)}
+		} else {
+			n.sideAll = true
+		}
+	}
+	s.newLinkedNote(&entry)
+	s.notes.list = append(s.notes.list, entry)
+	if n == &s.notes {
+		s.selectNoteWithoutSave(entry.ID)
+		n.view.treeFolderSelection = false
+		n.view.drawer = false
+		s.noteOpenAncestors(entry.Folder)
+	} else {
+		n.selected = entry.ID
+		n.view.mode = noteSource
+		n.setPreviewScroll(0)
+		n.view.clearPreviewSelection()
+		s.syncNoteSidebarContent(n)
+	}
+	n.view.focus = hitNoteTitle
+	s.save()
+}
+
 func (s *State) selectNote(id string) bool {
 	if !s.flushNoteDraft() {
 		return false
@@ -487,7 +535,7 @@ func (s *State) clickNotes(id gfx.ID) bool {
 			return true
 		}
 		s.noteLinksRecheck()
-		s.activeSection = sectionNotes
+		s.setActiveSection(sectionNotes)
 		s.refreshNoteHosts()
 		s.save()
 		return true
@@ -530,19 +578,7 @@ func (s *State) clickNotes(id gfx.ID) bool {
 	}
 	switch id {
 	case hitNoteAdd:
-		if !s.flushNoteDraft() {
-			return true
-		}
-		now := s.options.WallNow().UTC().Format(time.RFC3339Nano)
-		entry := savedNote{Revision: noteID(), ID: noteID(), Folder: n.folder, Order: len(n.list), Created: now, Updated: now}
-		s.newLinkedNote(&entry)
-		n.list = append(n.list, entry)
-		s.selectNote(entry.ID)
-		n.view.treeFolderSelection = false
-		n.view.drawer = false
-		n.view.focus = hitNoteTitle
-		s.noteOpenAncestors(entry.Folder)
-		s.save()
+		s.addNote(n)
 	case hitNoteDelete:
 		if n.selected != "" {
 			n.confirm = "note"

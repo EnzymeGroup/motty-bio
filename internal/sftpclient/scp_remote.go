@@ -17,10 +17,6 @@ import (
 	"motty/internal/scpclient"
 )
 
-// ErrSCPNoEdit reports that saving an edited file needs SFTP: the SCP backend
-// cannot replace a file atomically.
-var ErrSCPNoEdit = errors.New("scp: saving edits needs SFTP; this server only offers SCP")
-
 // scpRemote is the file backend for a server without an SFTP subsystem. Every
 // operation is one exec channel: transfers run `scp`, the rest a fixed command
 // with strictly quoted paths. The listing is whatever `ls` prints, so it is
@@ -144,7 +140,15 @@ func (r *scpRemote) Getwd() (string, error) {
 	}
 	directory := strings.TrimSpace(string(out))
 	if !path.IsAbs(directory) {
-		return "", fmt.Errorf("scp: the server did not report a working directory")
+		if directory == "" {
+			return "", fmt.Errorf("scp: the server did not report a working directory")
+		}
+		// pwd answered, so whatever else came first is text the server wrote.
+		sample := directory
+		if len(sample) > 80 {
+			sample = sample[:80]
+		}
+		return "", fmt.Errorf("scp: the server did not report a working directory: %w: %q", ErrChannelNoise, sample)
 	}
 	return directory, nil
 }
@@ -211,6 +215,13 @@ func (r *scpRemote) run(format string, args ...string) error {
 }
 
 func (r *scpRemote) Mkdir(name string) error { return r.run("mkdir -p -- {}", name) }
+
+// CreateFile creates an empty file and fails if the path already exists. The
+// redirection runs under sh with noclobber, whatever the login shell is, so a
+// file created in the meantime is never truncated.
+func (r *scpRemote) CreateFile(name string) error {
+	return r.run(`sh -c 'set -C; : > "$1"' sh {}`, name)
+}
 
 // Remove and RemoveDirectory run under the C locale like the listing commands:
 // their errors are matched by message, and a localized server would not say the

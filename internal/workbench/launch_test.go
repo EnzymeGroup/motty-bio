@@ -1,13 +1,19 @@
 package workbench
 
 import (
+	"context"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/vivaui/viva/app/proxy"
 	"github.com/vivaui/viva/gfx"
 	"motty/internal/sshconn"
 	"motty/internal/update"
@@ -174,7 +180,7 @@ func TestCheckingForUpdatesOffersTheDownloadOfANewerVersion(t *testing.T) {
 	world, options := newWorld(t)
 	_ = world
 	options.Invalidate = func() {}
-	options.CheckUpdate = func() (update.Release, error) {
+	options.CheckUpdate = func(*http.Client) (update.Release, error) {
 		return update.Release{Version: "99.0.0", URL: "https://example.com/release"}, nil
 	}
 	var opened []string
@@ -204,7 +210,7 @@ func TestCheckingForUpdatesOffersTheDownloadOfANewerVersion(t *testing.T) {
 func TestANewVersionIsOfferedInADialogWithItsNotesAsMarkdown(t *testing.T) {
 	_, options := newWorld(t)
 	options.Invalidate = func() {}
-	options.CheckUpdate = func() (update.Release, error) {
+	options.CheckUpdate = func(*http.Client) (update.Release, error) {
 		return update.Release{Version: "99.0.0", URL: "https://example.com/release", Notes: "## Fixed\n- the thing"}, nil
 	}
 	var opened []string
@@ -239,7 +245,7 @@ func TestANewVersionIsOfferedInADialogWithItsNotesAsMarkdown(t *testing.T) {
 func TestALinkInTheReleaseNotesOpensInTheBrowser(t *testing.T) {
 	_, options := newWorld(t)
 	options.Invalidate = func() {}
-	options.CheckUpdate = func() (update.Release, error) {
+	options.CheckUpdate = func(*http.Client) (update.Release, error) {
 		return update.Release{
 			Version: "99.0.0", URL: "https://example.com/release",
 			Notes: "See [#12](https://example.com/12) for the details.",
@@ -264,7 +270,7 @@ func TestASkippedVersionStaysQuietAtStartupButNotWhenAsked(t *testing.T) {
 	_, options := newWorld(t)
 	options.Invalidate = func() {}
 	version := "99.0.0"
-	options.CheckUpdate = func() (update.Release, error) {
+	options.CheckUpdate = func(*http.Client) (update.Release, error) {
 		return update.Release{Version: version, URL: "https://example.com/r"}, nil
 	}
 	state := New(options)
@@ -305,7 +311,7 @@ func TestASkippedVersionStaysQuietAtStartupButNotWhenAsked(t *testing.T) {
 func TestAnAvailableUpdateStaysInTheBarUntilThereIsNone(t *testing.T) {
 	_, options := newWorld(t)
 	options.Invalidate = func() {}
-	options.CheckUpdate = func() (update.Release, error) {
+	options.CheckUpdate = func(*http.Client) (update.Release, error) {
 		return update.Release{Version: "99.0.0", URL: "https://example.com/r"}, nil
 	}
 	state := newTestState(t, options)
@@ -342,7 +348,7 @@ func TestCheckingForUpdatesSaysSoWhenCurrentOrFailed(t *testing.T) {
 	options.Invalidate = func() {}
 	answer := update.Release{Version: update.Current, URL: "https://example.com/r"}
 	var failure error
-	options.CheckUpdate = func() (update.Release, error) { return answer, failure }
+	options.CheckUpdate = func(*http.Client) (update.Release, error) { return answer, failure }
 	state := newTestState(t, options)
 	state.Click(hitSettingsUpdateCheck)
 	waitUpdate(t, state, func() bool { return !state.update.checking })
@@ -360,7 +366,7 @@ func TestCheckingForUpdatesSaysSoWhenCurrentOrFailed(t *testing.T) {
 func TestTheAutoCheckIsOnByDefaultRunsAndCanBeTurnedOff(t *testing.T) {
 	_, options := newWorld(t)
 	options.Invalidate = func() {}
-	options.CheckUpdate = func() (update.Release, error) {
+	options.CheckUpdate = func(*http.Client) (update.Release, error) {
 		return update.Release{Version: "99.0.0", URL: "https://example.com/r"}, nil
 	}
 	state := New(options)
@@ -391,7 +397,7 @@ func TestTheAutoCheckAsksAgainAfterItsInterval(t *testing.T) {
 	_, options := newWorld(t)
 	options.Invalidate = func() {}
 	var calls atomic.Int32
-	options.CheckUpdate = func() (update.Release, error) {
+	options.CheckUpdate = func(*http.Client) (update.Release, error) {
 		calls.Add(1)
 		return update.Release{Version: update.Current, URL: "https://example.com/r"}, nil
 	}
@@ -440,6 +446,160 @@ func TestWithoutALoginHookTheSettingIsAbsent(t *testing.T) {
 	}
 }
 
+func TestTrayIconSettingTogglesTheIconAndRemembersTheChoice(t *testing.T) {
+	_, options := newWorld(t)
+	var calls []bool
+	options.SetTrayIcon = func(visible bool) { calls = append(calls, visible) }
+	state := newTestState(t, options)
+	openGeneralSettings(state)
+	_, texts := paintedTexts(state)
+	if !contains(texts, state.messages.Tools.GeneralTrayIcon) {
+		t.Fatalf("no tray icon row: %q", texts)
+	}
+	if state.trayIconOff {
+		t.Fatal("the icon starts hidden")
+	}
+	state.Click(hitSettingsTrayIconToggle)
+	if !state.trayIconOff || len(calls) != 1 || calls[0] {
+		t.Fatalf("off %v, calls %v", state.trayIconOff, calls)
+	}
+	if !TrayIconHidden(options.StatePath) {
+		t.Fatal("hiding the icon was not saved for the next start")
+	}
+	state.Close()
+
+	again := newTestState(t, options)
+	if !again.trayIconOff {
+		t.Fatal("the hidden icon came back on the next start")
+	}
+	openGeneralSettings(again)
+	again.Click(hitSettingsTrayIconToggle)
+	if again.trayIconOff || len(calls) != 2 || !calls[1] {
+		t.Fatalf("off %v, calls %v", again.trayIconOff, calls)
+	}
+	if TrayIconHidden(options.StatePath) {
+		t.Fatal("showing the icon again was not saved")
+	}
+}
+
+// A real window saves once at start, so every later toggle goes through the
+// incremental writer rather than the full one. The choice must survive that
+// path in both directions, including hiding the icon again after showing it.
+func TestTrayIconChoiceSurvivesTheIncrementalSavesOfARunningWindow(t *testing.T) {
+	_, options := newWorld(t)
+	options.SetTrayIcon = func(bool) {}
+	state := newTestState(t, options)
+	state.save() // the start-up save every real window makes first
+	if !state.hasSaved {
+		t.Fatal("the start-up save did not land")
+	}
+	openGeneralSettings(state)
+	state.Click(hitSettingsTrayIconToggle)
+	if !TrayIconHidden(options.StatePath) {
+		t.Fatal("hiding the icon after the start-up save was not stored")
+	}
+	state.Click(hitSettingsTrayIconToggle)
+	if TrayIconHidden(options.StatePath) {
+		t.Fatal("showing the icon after the start-up save was not stored")
+	}
+	state.Click(hitSettingsTrayIconToggle)
+	if !TrayIconHidden(options.StatePath) {
+		t.Fatal("hiding the icon again was not stored")
+	}
+}
+
+// The same walk, but the window starts from a store that already hides the
+// icon: the start-up restore, not a fresh default, is what the first toggle
+// changes.
+func TestTrayIconChoiceSurvivesTogglesAfterARestoreThatHidesTheIcon(t *testing.T) {
+	_, options := newWorld(t)
+	options.SetTrayIcon = func(bool) {}
+	first := newTestState(t, options)
+	openGeneralSettings(first)
+	first.Click(hitSettingsTrayIconToggle)
+	if !TrayIconHidden(options.StatePath) {
+		t.Fatal("hiding the icon was not stored")
+	}
+	first.Close()
+
+	state := newTestState(t, options)
+	if !state.trayIconOff {
+		t.Fatal("the restore did not read the hidden icon")
+	}
+	state.save() // the start-up save every real window makes first
+	openGeneralSettings(state)
+	state.Click(hitSettingsTrayIconToggle)
+	if TrayIconHidden(options.StatePath) {
+		t.Fatal("showing the icon after a restoring start was not stored")
+	}
+	state.Click(hitSettingsTrayIconToggle)
+	if !TrayIconHidden(options.StatePath) {
+		t.Fatal("hiding the icon again after a restoring start was not stored")
+	}
+}
+
+// Every committed save bumps the store's data version, and the assistant hub
+// answers that by reloading the settings of every window — the one that saved
+// included. That reload reads the store afresh and clears hasSaved, so the next
+// save is a full one. The tray choice must survive both the reload and the full
+// save that follows it, in each direction.
+func TestTrayIconChoiceSurvivesTheSettingsReloadThatFollowsASave(t *testing.T) {
+	_, options := newWorld(t)
+	options.SetTrayIcon = func(bool) {}
+	state := newTestState(t, options)
+	state.save()
+	openGeneralSettings(state)
+
+	state.Click(hitSettingsTrayIconToggle) // hide
+	if !TrayIconHidden(options.StatePath) {
+		t.Fatal("hiding the icon was not stored")
+	}
+	if err := state.reloadSettings(); err != nil {
+		t.Fatalf("settings reload: %v", err)
+	}
+	if !state.trayIconOff {
+		t.Fatal("the settings reload after hiding the icon brought it back")
+	}
+	state.save() // the full save the cleared hasSaved now makes
+	if !TrayIconHidden(options.StatePath) {
+		t.Fatal("the full save after the reload dropped the hidden icon")
+	}
+
+	state.Click(hitSettingsTrayIconToggle) // show
+	if TrayIconHidden(options.StatePath) {
+		t.Fatal("showing the icon was not stored")
+	}
+	if err := state.reloadSettings(); err != nil {
+		t.Fatalf("settings reload: %v", err)
+	}
+	if state.trayIconOff {
+		t.Fatal("the settings reload after showing the icon hid it again")
+	}
+	state.save()
+	if TrayIconHidden(options.StatePath) {
+		t.Fatal("the full save after the reload hid the icon again")
+	}
+}
+
+func TestWithoutATrayHookTheSettingIsAbsent(t *testing.T) {
+	state := newTestState(t, testOptions(t))
+	openGeneralSettings(state)
+	_, texts := paintedTexts(state)
+	if contains(texts, state.messages.Tools.GeneralTrayIcon) {
+		t.Fatal("a tray icon row without a way to change it")
+	}
+}
+
+func TestTrayIconHiddenReadsTheSavedChoiceAndDefaultsToShow(t *testing.T) {
+	_, options := newWorld(t)
+	if TrayIconHidden(options.StatePath) {
+		t.Fatal("a fresh state hides the icon")
+	}
+	if TrayIconHidden(filepath.Join(t.TempDir(), "absent.db")) {
+		t.Fatal("a store that cannot be read hides the icon")
+	}
+}
+
 func TestAWaitingRequestStartsWhenTheDialogIsClosedByAKey(t *testing.T) {
 	state, world, _ := launchState(t)
 	state.Launch([]string{"ssh://one@one.example.com/"})
@@ -469,7 +629,7 @@ func TestAWaitingRequestStartsWhenTheDialogIsClosedByAKey(t *testing.T) {
 func TestAMissingReleaseIsSaidPlainlyNotAsAFailure(t *testing.T) {
 	_, options := newWorld(t)
 	options.Invalidate = func() {}
-	options.CheckUpdate = func() (update.Release, error) { return update.Release{}, update.ErrNoRelease }
+	options.CheckUpdate = func(*http.Client) (update.Release, error) { return update.Release{}, update.ErrNoRelease }
 	state := newTestState(t, options)
 	state.Click(hitSettingsUpdateCheck)
 	waitUpdate(t, state, func() bool { return !state.update.checking })
@@ -717,5 +877,123 @@ func TestAFailedLinkDoesNotShowItsPassword(t *testing.T) {
 	state.Wake()
 	if strings.Contains(state.status, "secret") || !strings.Contains(state.status, "***") {
 		t.Fatalf("status %q", state.status)
+	}
+}
+
+func TestUpdateCheckOffersDirectRetryWhenProxyUnavailable(t *testing.T) {
+	_, options := newWorld(t)
+	options.Invalidate = func() {}
+	var (
+		gotClient *http.Client
+		checkErr  error
+	)
+	options.CheckUpdate = func(client *http.Client) (update.Release, error) {
+		gotClient = client
+		if checkErr != nil {
+			return update.Release{}, checkErr
+		}
+		return update.Release{Version: update.Current}, nil
+	}
+	state := newTestState(t, options)
+	openAboutSettings(state)
+
+	// 1. Initial state: no direct retry button
+	_, texts := paintedTexts(state)
+	if contains(texts, state.messages.Tools.GeneralUpdateDirectRetry) {
+		t.Fatal("direct retry button must not appear before a proxy failure")
+	}
+
+	// 2. Normal check fails with proxy.ErrUnavailable.
+	checkErr = fmt.Errorf("%w: proxy settings cannot be read", proxy.ErrUnavailable)
+	state.Click(hitSettingsUpdateCheck)
+	waitUpdate(t, state, func() bool { return !state.update.checking })
+	if !state.update.proxyFailed {
+		t.Fatal("expected proxyFailed = true")
+	}
+
+	// 3. UI now shows direct retry button
+	_, texts = paintedTexts(state)
+	if !contains(texts, state.messages.Tools.GeneralUpdateDirectRetry) {
+		t.Fatalf("expected direct retry button in texts: %q", texts)
+	}
+
+	// 4. Click direct retry button: should use direct client (Proxy == nil)
+	checkErr = nil
+	state.Click(hitSettingsUpdateDirectRetry)
+	waitUpdate(t, state, func() bool { return !state.update.checking })
+	if gotClient == nil {
+		t.Fatal("expected direct retry to pass a client")
+	}
+	tr, ok := gotClient.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("expected *http.Transport, got %T", gotClient.Transport)
+	}
+	if tr.Proxy != nil {
+		t.Fatal("expected direct client to have nil Proxy")
+	}
+
+	// 5. Successful check clears proxyFailed and hides direct retry button
+	if state.update.proxyFailed {
+		t.Fatal("expected proxyFailed = false after successful retry")
+	}
+	_, texts = paintedTexts(state)
+	if contains(texts, state.messages.Tools.GeneralUpdateDirectRetry) {
+		t.Fatal("direct retry button must disappear after successful check")
+	}
+}
+
+func TestUpdateCheckOffersDirectRetryWhenProxyCannotBeReached(t *testing.T) {
+	// TUN mode can leave an HTTP proxy address that no longer resolves. The
+	// settings are readable, but connecting to that proxy fails. A refused
+	// loopback connection produces the same proxyconnect failure without DNS.
+	proxyURL, err := url.Parse("http://127.0.0.1:1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = http.ProxyURL(proxyURL)
+
+	_, options := newWorld(t)
+	options.Invalidate = func() {}
+	options.CheckUpdate = func(client *http.Client) (update.Release, error) {
+		if client == nil {
+			client = &http.Client{Transport: transport, Timeout: time.Second}
+		}
+		request, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "https://dl.motty.page/latest.json", nil)
+		if err != nil {
+			return update.Release{}, err
+		}
+		response, err := client.Do(request)
+		if response != nil {
+			response.Body.Close()
+		}
+		return update.Release{}, err
+	}
+	state := newTestState(t, options)
+	openAboutSettings(state)
+	state.Click(hitSettingsUpdateCheck)
+	waitUpdate(t, state, func() bool { return !state.update.checking })
+	if !state.update.proxyFailed {
+		t.Fatalf("an unreachable proxy must offer a direct retry: %v", state.update.text)
+	}
+	_, texts := paintedTexts(state)
+	if !contains(texts, state.messages.Tools.GeneralUpdateDirectRetry) {
+		t.Fatalf("direct retry not painted: %q", texts)
+	}
+}
+
+func TestSilentUpdateCheckDoesNotOfferDirectRetry(t *testing.T) {
+	_, options := newWorld(t)
+	options.Invalidate = func() {}
+	options.CheckUpdate = func(*http.Client) (update.Release, error) {
+		return update.Release{}, fmt.Errorf("%w: proxy settings cannot be read", proxy.ErrUnavailable)
+	}
+	state := newTestState(t, options)
+	openAboutSettings(state)
+
+	state.checkForUpdates(false)
+	waitUpdate(t, state, func() bool { return !state.update.checking })
+	if state.update.proxyFailed {
+		t.Fatal("a check nobody asked for must not leave a direct retry without an explanation")
 	}
 }

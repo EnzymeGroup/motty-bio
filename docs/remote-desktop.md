@@ -81,15 +81,24 @@ type Session interface {
 * **Fullscreen** in the desktop toolbar or tab menu, or `Ctrl+Alt+Enter`, uses
   Viva's native fullscreen window and gives the whole monitor to the selected
   desktop, hiding other panes, tabs and side panels without changing their saved
-  layout. The floating exit button and the same chord restore the window.
+  layout. The floating bar holds the pin, the exit button, the keyboard switch,
+  the RTT badge and a menu that docks it to the top, bottom, left or right edge;
+  it can also be dragged anywhere over the picture, snapping to an edge when let
+  go near one, and it keeps the spot along that edge where it was let go. Its
+  placement, edge or spot, is remembered on this computer. Pinned (the
+  default), the bar stays visible; unpinned, it slides under its edge (a free
+  bar fades into the middle of where it was) and leaves a small translucent
+  tab with the connection light where it sits. Only that tab brings the bar
+  out; the rest of the picture, the edge included, keeps its clicks. The
+  same chord restores the window.
   `Ctrl+Alt+G` still releases the keyboard. Fullscreen exits if the connection
   ends, another page is activated, or a Motty dialog needs attention. The
   fullscreen frame is not saved as the next launch's window placement.
 * RDP tabs offer **Show network latency (RTT)** in the tab menu, sharing the
   existing latency display preference with SSH terminals (off by default).
-  The status line, or a floating badge in fullscreen/picture-only mode, shows
-  the latest average TCP RTT reported by the RDP server through MS-RDPBCGR
-  network characteristics auto-detection. Its tooltip names the sample time:
+  The status line or the fullscreen bar shows the latest average TCP RTT
+  reported by the RDP server through MS-RDPBCGR network characteristics
+  auto-detection. Its tooltip names the sample time:
   this is not input-to-display latency, and refresh frequency is controlled by
   the server. Before a measurement, or on a server without auto-detection,
   `RTT —` explicitly means unavailable. No ping, artificial frame refresh or
@@ -102,26 +111,44 @@ type Session interface {
   indicator rather than a fabricated measurement.
 * A backend whose server can change its desktop's size while it runs implements
   `desktop.Resizer` (RDP, once the server has opened its display control
-  channel). The workbench then asks for the pane's pixels and the display's
-  scale when it connects (`desktop.Options.Width/Height/Scale`), draws the
-  picture pixel for pixel (`Surface.DrawPixels`) and, in Fit mode, asks the server
-  for a new size when the pane has held one for 250 ms. Scaling the picture to
-  the pane (what VNC and a server without the channel still get) resamples text
-  that the server rasterized for another size, which is what made RDP text look
-  soft at 125% and 150%. The status line reads 100% for such a picture.
-  Actual size stops the following and keeps the size the server has.
+  channel). The workbench then asks for a desktop the size of the pane when it
+  connects (`desktop.Options.Width/Height/Scale`) and, in Fit mode, asks the
+  server for a new size when the pane has held one for 250 ms. Actual size stops
+  the following and keeps the size the server has.
+* The scale an RDP server is asked for (`DesktopScaleFactor`, in the handshake
+  and in every display-control resize) is the remote session's DPI, so it is the
+  host's **Remote scaling** choice, not this display's scale. A host that never
+  chose gets its platform's default, as the platform's own client does: **Match
+  this display** on Windows, **100%** on macOS and Linux; the choice is saved
+  only when it differs from that default. At **100%** the desktop is the pane's logical size: on a 1x display it is drawn
+  pixel for pixel, on a scaled display it is scaled up to the pane, and moving
+  the window to another display asks the server for nothing. **Match this
+  display** asks for the pane's device pixels at the display's scale and draws
+  them pixel for pixel (`Surface.DrawPixels`), the sharpest text on a Retina or
+  125%/150% display; it changes the remote session's DPI to that scale, which a
+  Windows session shared with other clients keeps (Explorer's taskbar toolbars
+  rearrange, icons and menus stay large). A fixed resolution is always at 100%.
+  The choice is in the host editor's Quality and bandwidth section and the
+  desktop bar's quality menu, and a change connects again. Scaling a picture to
+  the pane (what VNC and a server without the channel get) resamples text the
+  server rasterized for another size. The status line reads 100% for a picture
+  at its own size.
 * Pointer events with left, middle, right, wheel notches, and the held modifiers.
 * Focus capture: while the picture has the focus, none of Motty's shortcuts run
   and the keys go to the remote. `Ctrl+Alt+G` releases the keyboard (the status
   line says so) and takes it again. The shortcut handler returns before any
   configured shortcut sees the chord.
-* The status line: remote size, scale, "Through SSH" or "Not encrypted", clipboard
-  sharing, and the escape chord. A host that chose "the picture alone" (its
+* The status line: remote size, scale, "Through SSH" or "Not encrypted", the
+  clipboard switch, and the escape chord. The switch shows whether the
+  clipboard crosses; when it is off it offers to turn it on, and a click turns
+  the exchange on or off in the running session and saves the choice with the
+  host, as its editor's switch does. A host that chose "the picture alone" (its
   editor switch, or the tab menu's checkbox) drops the bar above the picture and
-  this line: their room goes to the picture, the escape chord moves to a note in
-  the picture's corner while the keyboard is captured, the size and protection
-  move to the tab's tooltip, and the bar's controls (scaling, Ctrl+Alt+Del, the
-  keyboard switch) live in the tab's menu.
+  this line: their room goes to the picture, and nothing is laid over it, so
+  the remote's own taskbar and panels along its edges stay visible and
+  clickable. The size and protection move to the tab's tooltip, and the bar's
+  controls (scaling, Ctrl+Alt+Del, the keyboard switch with its chord) live in
+  the tab's menu; the RTT badge, a part of the status line, is not shown.
 * Hidden tabs ask for nothing (`SetActive`); the tab visible in the active
   workspace is active. Viva cannot say whether the window is minimized or covered,
   so that case still receives updates.
@@ -207,6 +234,13 @@ DesktopSize; pointer, key and cut-text messages.
   answers in whichever format it has when it answers, then asks for the whole
   desktop again. JPEG quality needs
   the Tight encoding, which is not implemented.
+* An idle connection sends nothing of its own: RFB is demand-driven, so a
+  visible desktop with no changes has one update request outstanding and no
+  traffic. A server or middlebox that expires idle clients then drops it. When
+  the server offers one, the client uses the server's own keepalive: the Fence
+  extension (RealVNC, TigerVNC), whose server requests are answered in any case,
+  or UltraVNC's one-byte KeepAlive. One is sent every 15 seconds while the
+  connection is up. A server that offers neither is sent nothing it might refuse.
 * Not supported: RA256, RA2ne/RA256ne, VeNCrypt/TLS, Tight/JPEG,
   extended clipboard, images in the clipboard, audio, file transfer, changing
   the remote resolution, multiple screens.
@@ -216,6 +250,14 @@ DesktopSize; pointer, key and cut-text messages.
   stream itself stays in the clear, so route the connection through SSH when the
   network is not trusted. The server's Diffie-Hellman parameters are bounded
   (512-bit to 4096-bit) and validated before the client computes anything.
+  Authentication signs in the connection, not the Mac's user session: a Mac at
+  its login window (after a restart or a logout, or with its screen locked)
+  shows that window over VNC, and the account password has to be typed there,
+  exactly as with Apple's own Screen Sharing. **Type login password** in the
+  bar (and in the tab menu) types the password the connection was accepted with
+  and presses Return, for a session that authenticated a system account. It
+  runs only when the user asks, because only the user can see that the login
+  window is what the picture shows.
 * Key releases reach the remote on macOS, Windows and X11; they were exercised
   with synthetic key events on the Windows and Linux machines (xdotool,
   `keybd_event`), not with a physical keyboard or an input method. Viva's web
@@ -277,8 +319,10 @@ carries 20,000 lines for audio input, drive, printer, camera and USB redirection
 that Motty does not expose; the audio output channel was reimplemented
 (`internal/rdpcore/protocol/rdpsnd`). 37,000 lines remain in the tree (24,000 of code, the rest tests). It is
 a fork that does not track upstream; `NOTICE.md` lists every change. The cost of
-the copy in the stripped macOS binary is +1.04 MB (19.53 MB to 20.57 MB), with no new
-module in `go.mod`.
+the copy in the stripped macOS binary is +1.04 MB (19.53 MB to 20.57 MB). H.264
+pictures are decoded by the operating system's decoder through
+`github.com/shibukawa/hwmediacodec` (see "What it speaks"); that is the one
+module this path added.
 
 ### What it speaks
 
@@ -292,14 +336,19 @@ can read and alter the session, including the password: the switch states that,
 and the status line reports the connection as **Not encrypted** (a tunneled host
 still reports the SSH protection). Go leaves the TLS suites that use RSA key
 exchange out of its defaults; a server that offers nothing newer is reached by
-the host's **Allow legacy TLS** switch, or by **Retry with legacy TLS** on the
-failure page, which turns that switch on and saves it. Either adds those
-AES-CBC and AES-GCM suites to the offer. It is off by default because RSA key
-exchange has no forward secrecy and CBC has known weaknesses. NLA starts with
+the host's **TLS compatibility mode** switch, or by **Retry with TLS
+compatibility mode** on the failure page, which turns that switch on and saves
+it. Either adds those AES-CBC, AES-GCM and 3DES suites to the offer and probes
+down to TLS 1.0 when needed. It is off by default because RSA key exchange has
+no forward secrecy and CBC/3DES have known weaknesses. NLA starts with
 SPNEGO; if token negotiation fails before credentials are sent, it reconnects
 once using raw NTLM tokens for older WinPR servers such as GNOME Remote Desktop
-on Ubuntu 22.04. Both paths keep certificate checks, NTLMv2 MIC/channel binding
-and CredSSP public-key verification. The client always signs the SPNEGO
+on Ubuntu 22.04. A server that breaks on the SPNEGO wrapping itself, after the
+challenge or the Authenticate message, cannot be retried automatically without
+a second logon attempt, so the host's **CredSSP compatibility mode (raw NTLM
+tokens)** switch starts the handshake with raw tokens instead. Both paths keep
+certificate checks, NTLMv2 MIC/channel binding and CredSSP public-key
+verification. The client always signs the SPNEGO
 mechanism list it offered; Windows 11 24H2 and Server 2025 reject the
 public-key binding when that MIC is absent, even though their challenge does
 not request it. The MIC exchange counts as a signed message, so both directions
@@ -313,17 +362,18 @@ that same TSRequest; Windows tears the TLS session down with an internal_error
 when the two are split. After sending an Authenticate
 message, failures stop automatic retries and TLS-only fallback.
 Bitmap updates (RLE, Planar, NSCodec, drawing orders) and the RDPGFX
-pipeline (RemoteFX, ClearCodec, progressive RemoteFX, uncompressed; H.264 is
-not offered),
-fast-path updates, 32-bit colour. Input: keys as scancodes of a US keyboard (the
+pipeline (RemoteFX, ClearCodec, progressive RemoteFX, uncompressed; H.264/AVC420
+through the operating system's decoder, see below), fast-path updates, 32-bit
+colour. Input: keys as scancodes of a US keyboard (the
 remote layout decides characters; Shift is added where the character needs it,
 `internal/desktop/rdp/scancode.go`), the committed text of an input method and
 pastes as Unicode events (UTF-16 pairs; a server application that ignores Unicode
 events, such as a terminal in xrdp, shows only some of them; while the desktop is
 focused the host's input method is disabled — `TextInput.DisableIME` — so the keys
 that switch and feed a method reach the remote, which composes with its own),
-pointer with three
-buttons and horizontal/vertical wheel. Clipboard text and pictures from
+pointer with three buttons
+and the mouse's back and forward side buttons (sent as RDP extended mouse
+events), and horizontal/vertical wheel. Clipboard text and pictures from
 this computer, and files in both directions (CLIPRDR, see "Copying a picture to
 the server", "Copying files to the server" and "Copying files from the server"), per host, off
 by default. Audio output over rdpsnd — the static channel, or the
@@ -336,10 +386,62 @@ in which case the client asks the server for no audio channel at all and this
 computer opens no output device. The system's own output volume and mute decide
 whether what is played is heard. The sound is written on the session's receive
 path, so an output device that stops consuming pauses the session's other
-channel data for at most the sound buffer, a fifth of a second. Suppress Output while the tab is hidden. The initial desktop matches
-the pane's device pixels and display scale (1600x900 only when the caller supplies
+channel data for at most the sound buffer, a fifth of a second. Microphone
+input is redirected over the `AUDIO_INPUT` dynamic virtual channel (MS-RDPEAI,
+16-bit PCM mono or stereo): it is off by default per host, and the host's
+**Forward local microphone** switch turns it on, opening the computer's default
+input device only when a remote application starts recording. Suppress Output while the tab is hidden. The initial desktop matches
+the pane at the host's remote scaling (1600x900 only when the caller supplies
 no size). A server with the RDPEDISP display-control channel follows the pane
 in Fit mode, including fullscreen transitions; otherwise the picture is scaled.
+
+### Multiple monitors
+
+The host's **Use all my monitors for the remote session** switch (RDP only, off
+by default) makes a fullscreen session cover every monitor of this computer,
+as the Windows client's switch of the same name does. Entering fullscreen
+(`Ctrl+Alt+Enter` or the toolbar button) asks Viva for a window over the box
+around all monitors (`Window.SetFullscreenAllMonitors`, `Window.Monitors`) and
+gives the server the monitors through the RDPEDISP monitor layout
+(`MS-RDPEDISP` `DISPLAYCONTROL_MONITOR_LAYOUT`, `Session.ResizeMonitors`): the
+primary monitor at the origin, the others at their places around it, each at
+the host's remote scaling. Leaving fullscreen asks for the pane's single desktop
+again. The layout is sent in the running session, not in the handshake, so it
+needs a server whose display channel announces room for that many monitors
+(`Session.MaxMonitors`); a Windows 10 server accepted two monitors, one left
+of the primary, and made a desktop the size of their bounding box. Without
+that, with one monitor, or where the window cannot span (a Wayland compositor,
+or macOS with "Displays have separate Spaces" on) the session is fullscreen on
+one monitor as before. Only a picture that follows the window (Fit mode) is
+given the monitors.
+
+### The pointer
+
+The server names the pointer's shape and Motty shows it as this system's
+cursor, so the remote's arrow, I-beam and resize shapes are the ones the
+remote system drew (`internal/desktop/rdp/session.go`, `desktop.PointerShape`).
+A hidden pointer hides this one; a system pointer is the ordinary arrow.
+
+One kind of shape a system cursor image cannot express on its own: the
+monochrome inverting pointers of Windows' **Windows Inverted** schemes, whose
+body shows the inverse of whatever is behind it (MS-RDPBCGR's AND/XOR masks,
+`XOR=1` over `AND=1`). Motty keeps those pixels apart in the decode
+(`internal/rdpcore/protocol/pointer`: `PointerUpdate.Invert`) instead of
+picking a color for them, and for the pointer's place makes a cursor image in
+which each of them is the inverse of the picture under it read from the
+presented surface (`gfx.Surface.Pixel`). The system draws that image as the
+pointer and moves it like any other, so it keeps the hardware pointer's
+smoothness and the picture is not repainted as it moves; the image is made
+again only when the pointer reaches pixels with another picture under them or
+that picture changes, and the picture hit asks for it at each pointer place
+through `gfx.HitOptions.CursorImageAt`. Over the bars the ordinary arrow is
+shown, since the picture is not there to be inverted. The image has the
+picture's own scale, as for every shape the remote names: one image pixel is
+one picture pixel, so the pointer covers the same picture pixels at every size
+the picture is shown at — the pane's own picture at the scale the server was
+asked for, a picture shown pixel for pixel at the display's scale, and a
+picture scaled to the pane (a chosen resolution, or a server that cannot
+follow the pane) at the scale it is scaled by.
 
 ### Quality and bandwidth
 
@@ -405,6 +507,28 @@ Windows' decision, not the client's. Only Windows has a console session; xrdp
 ignores the field and always starts a new session, so the switch does nothing
 there.
 
+**Server redirection.** Some servers log the client on in one place and move the
+session elsewhere: GNOME Remote Desktop's remote login (Ubuntu 24.04) takes the
+connection in its system daemon and, once the user session is up, hands the client
+to that session's daemon with a Server Redirection PDU — a routing token, an
+account and that daemon's certificate, naming no other host. The client follows
+it as FreeRDP-based clients do (`internal/rdpcore/client.go`, `Connect`): it
+reconnects with the routing token as `routingToken`, authenticates the
+redirected session, accepts the redirection's certificate without asking again (it
+came over a connection already accepted), and the session continues there; a
+redirection may end any phase of the connection sequence. A redirection that names
+another host reconnects there on the same port, at most eight in a row. A password
+flagged `LB_PASSWORD_IS_PK_ENCRYPTED` is a cookie, and the client presents it over
+MS-RDSTLS (`internal/rdpcore/protocol/rdstls`) as mstsc and FreeRDP do. This is
+what GNOME Remote Desktop needs: it takes a client that announces Windows for
+mstsc and, unless the client asks for RDSTLS, expects the account of the first
+connection instead of the one the redirection names, so NLA with the
+redirection's account is refused with `STATUS_LOGON_FAILURE`. A server that does
+not select RDSTLS gets the NLA attempt as before. The handover is replayed by a
+scripted server (`redirection_test.go`, which checks the NTLM response, the
+sealed credentials, the RDSTLS exchange and the routing token), not by a live GNOME
+Remote Desktop machine.
+
 ### Copying files to the server
 
 Files go from this computer to the server through the clipboard, the way
@@ -415,7 +539,8 @@ system, or drop them on the picture and paste. The paste shortcut of this comput
 Ctrl+V; a file manager also leaves the files' names on the clipboard as text, and
 those are not typed instead. The files dropped stay the remote clipboard until
 something new is copied here. The host's clipboard
-sharing must be on and the server must negotiate file transfer; a drop on a
+sharing must be on (the status line's clipboard switch turns it on) and the
+server must negotiate file transfer; a drop on a
 connection that cannot take files says why in a notice.
 
 Nothing is sent when the files are copied. Motty announces `FileGroupDescriptorW`
@@ -450,7 +575,8 @@ text, so an application that takes pictures gets the image and one that takes on
 text finds nothing. The PNG is turned into a DIB when the server's application asks
 for it, and the same picture is not announced again by every click. Text or files
 copied afterwards replace the picture on the remote clipboard, and copying the
-same picture again offers it again. The host's clipboard sharing must be on.
+same picture again offers it again. The host's clipboard sharing must be on, or
+turned on from the status line's clipboard switch.
 
 The picture is read as a PNG of at most 32 MiB (`app.MaxClipboardImageBytes`); a
 larger one is not offered. A picture copied on the server does not come back to
@@ -466,30 +592,69 @@ file list (`CF_HDROP` on Windows, file URLs on macOS, `text/uri-list` and
 `x-special/gnome-copied-files` on Linux), so they paste in Finder, Explorer, a
 Linux file manager or any application that takes files.
 
+On Windows the list is promised to this computer's clipboard instead
+(`app.SetClipboardFilePromises`): the descriptor tree goes on the clipboard, and
+a file's bytes are fetched from the server only when the user pastes it. Copying
+a large file inside the remote session therefore transfers nothing until it is
+pasted here, as with Windows' own client; Explorer shows the copy's progress.
+The promise reads the content a 64 KiB range at a time, and the server's
+clipboard data stays locked while it is on the clipboard. When something else
+replaces the local clipboard, the promise's release callback unlocks the
+server's data and the list is dropped. macOS and Linux file managers copy the
+paths the clipboard names and cannot ask for a file's content at paste time, so
+there the files are still read into the staging directory as soon as the server
+copies them.
+
 The server's clipboard data is locked (`CB_LOCK_CLIPDATA`) while it is read, as
 `mstsc` does, and unlocked when the read ends; a copy made on the server
 meanwhile therefore cannot change the list under the read. A new remote
 clipboard cancels an older read and releases its lock, so an old selection never
 replaces a newer one. The lock is taken before the list request; the size and
 64 KiB byte-range requests carry its id, which is what makes Windows serve the
-contents after the lock.
+contents after the lock. In the promised case the same lock is held for as long
+as the clipboard holds the promise, and a newer remote clipboard or a local copy
+releases it.
 
-The clipboard holds paths, not copies: the staging directory has to stay while
-a paste may still read it, and the system's temporary-directory cleanup or the
-user removes it afterwards. Names that could leave the staging directory
+Where the files are downloaded, the clipboard holds paths, not copies: the
+staging directory has to stay while a paste may still read it, and the system's
+temporary-directory cleanup or the user removes it afterwards. A promised list
+takes at most 4096 entries and names the shell can describe; a larger selection,
+or one the platform refuses, is downloaded as before. Names that could leave the staging directory
 (`..`, absolute paths, empty components) are refused and counted; Windows'
 forbidden characters and device names (`CON`, `COM1`, …) are made safe the same
 way as in the other direction; paths are limited to 32 levels and the list to
 20000 entries. An entry that cannot be written is counted in the notice rather
 than leaving a paste that looks complete.
 
+### H.264 pictures
+
+The server sends AVC420 only after the client advertises it in the RDPGFX
+capabilities, and this client does so only when the operating system has a
+decoder: VideoToolbox on macOS, Media Foundation on Windows, and VA-API, Intel
+VPL or NVDEC on Linux. A machine without one keeps the old path, where the
+server paints with RemoteFX or ClearCodec. The library
+`github.com/shibukawa/hwmediacodec` loads the system decoder at run time, so the
+decoder itself needs no cgo and the Windows and Linux builds still cross-compile
+with `CGO_ENABLED=0`. Each AVC surface has its own decoder
+and its own stream; the picture is copied into the surface at its destination
+rectangle and then takes the same surface-to-output and dirty-rectangle path as
+every other codec. A stream that errors is dropped, and the next IDR restarts it
+with a fresh decoder. The decoded picture is requested in RGBA display order:
+RDP's low-latency streams have no B-frames, and a remote desktop wants the
+newest picture rather than an intermediate one. AVC444 needs its luma and chroma
+streams combined after decoding, which the platform decoders do not do, so its
+capability flag is not advertised and a server that sends it anyway paints
+nothing rather than a broken picture.
+
 ### Limits
 
-Audio input (microphone redirection), drive/printer/smartcard/USB redirection,
-multiple monitors, dynamic resolution change from the client, RD Gateway,
+Drive, printer, smartcard and USB redirection,
+multiple monitors other than in fullscreen (see Multiple monitors), RD Gateway,
 Kerberos or certificate-based logon
 (NTLM only), network-level authentication to a domain server that disables NTLM,
-H.264, clipboard formats other than text, images and files. A fresh Windows logon
+AVC444, H.264 on a machine whose operating system has no hardware decoder,
+clipboard formats other than text, images and files, the auto-reconnect
+cookie variant of MS-RDSTLS. A fresh Windows logon
 that finds the user signed in elsewhere asks the usual "sign out the other user?"
 question inside the picture, and a console session is disconnected when the same
 user signs in remotely (that is Windows policy, `fSingleSessionPerUser`).
@@ -544,8 +709,24 @@ the rest of the session — it answers the network auto-detect PDU with
 On the **Windows 11 test VM** (`tools/winenv`), with clipboard sharing on: a picture
 copied on this computer reached the session's clipboard (`Clipboard.GetImage`
 returned the same 320x200 picture, corner pixels included) and pasted into the
-remote Paint, shown in a capture of the session.
-The workbench's certificate question (new, trusted, changed, rejected) is
+remote Paint, shown in a capture of the session. The same VM, with the **Windows
+Inverted** pointer scheme (its `*_i.cur` files) applied, is where the inverted
+arrow of `internal/rdpcore/protocol/pointer/testdata/inverted-arrow.bin` came
+from. The pointer is now handed to the system as a cursor picture: over Notepad's
+text, an inverting I-beam reached the system at the pointer's place as a 64x64
+picture whose body was the inverse of the white page under it (`cursor` ->
+`image=64x64 hot=19,20 scale=2`), and moving the pointer did not repaint the
+picture.
+The H.264 path was exercised on this Mac (Apple Silicon): an IDR generated with
+x264 decodes through VideoToolbox into a 64x64 RGBA picture
+(`TestH264DecoderDecodesAPicture` in `internal/desktop/rdp`), and the graphics
+handler decodes an AVC420 PDU with a stub decoder, blits it into the surface at
+the PDU's destination rectangle and reports that rectangle
+(`TestAVC420DecodedPictureIsBlittedIntoItsSurface`,
+`TestAVC420DecoderFailureLeavesTheSurfaceAlone`). Not exercised: a live server
+that sends AVC420 (a Windows host with hardware video, or macrdp), the Media
+Foundation and VA-API/VPL/NVDEC decoders, and a picture that changes size
+between IDRs. The workbench's certificate question (new, trusted, changed, rejected) is
 covered by a unit test with a fake server. Not exercised: a domain-joined server,
 Windows Server editions, Windows 10, an RD Gateway, Kerberos, a real window,
 physical keyboards and input-method composition, the macOS and Linux builds of the
@@ -558,5 +739,4 @@ a console session, and xrdp ignores the field.
 ## Follow-ups
 
 * VeNCrypt/TLS with a certificate trust prompt like the SSH host-key prompt.
-* A cursor shape drawn locally (needs a hidden-cursor option in Viva).
 * Telling a covered or minimized window apart (Viva).

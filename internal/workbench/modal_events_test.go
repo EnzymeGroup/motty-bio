@@ -4,10 +4,15 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
+	"unicode/utf8"
 
 	"github.com/vivaui/viva/app"
+	"github.com/vivaui/viva/components"
 	"github.com/vivaui/viva/gfx"
+	"github.com/vivaui/viva/text"
 	"motty/internal/autofill"
+	"motty/internal/sshconn"
 )
 
 func modalEventDriver(t *testing.T, state *State) *app.Driver {
@@ -211,6 +216,61 @@ func TestHostDialogKeepsTypedContentWhenPressedOutside(t *testing.T) {
 	}
 }
 
+func TestHostLabelPointerDragPlacesCaretBeforeTheDuplicateSuffix(t *testing.T) {
+	state := newTestState(t, testOptions(t))
+	state.Click(hitAddHost)
+	label := strings.Repeat("production-", 8) + "副本"
+	typeInto(state, hitDialogLabel, label)
+
+	driver := modalEventDriverSize(t, state, 900, 700)
+	var field gfx.Hit
+	var geometry gfx.HitText
+	for index, hit := range driver.Snapshot().Hits {
+		if hit.ID != hitDialogLabel || hit.IsLabel {
+			continue
+		}
+		field = hit
+		geometry, _ = driver.Snapshot().HitTextAt(index)
+		break
+	}
+	if field.Bounds.Width <= 0 || geometry.Bounds.Width <= 0 || geometry.Scroll <= 0 {
+		t.Fatalf("the long label did not scroll: field=%+v text=%+v", field.Bounds, geometry)
+	}
+	suffix := utf8.RuneCountInString(label) - utf8.RuneCountInString("副本")
+	style := gfx.TextStyle{Size: geometry.Size, Weight: geometry.Weight}
+	before := geometry.Bounds.X + gfx.ReferenceTextEngine().Caret(label, style.Size, style.Weight, state.editor.label.ByteOffset(suffix)) - geometry.Scroll
+	after := geometry.Bounds.X + gfx.ReferenceTextEngine().Caret(label, style.Size, style.Weight, state.editor.label.ByteOffset(suffix+1)) - geometry.Scroll
+	if after <= before || before < field.Bounds.X || after > field.Bounds.X+field.Bounds.Width {
+		t.Fatalf("the duplicate suffix is not wholly in view: before=%.1f after=%.1f field=%+v", before, after, field.Bounds)
+	}
+	x := (before + after) / 2
+	y := geometry.Bounds.Y + geometry.Bounds.Height/2
+
+	if err := driver.Press(x, y, gfx.PointerButtonPrimary); err != nil {
+		t.Fatal(err)
+	}
+	if got := state.editor.label.Caret(); got != suffix && got != suffix+1 {
+		t.Fatalf("pressing the visible suffix put the caret at %d, want %d or %d", got, suffix, suffix+1)
+	}
+	if err := driver.Release(x, y, gfx.PointerButtonPrimary); err != nil {
+		t.Fatal(err)
+	}
+
+	start := before + (after-before)/4
+	if err := driver.Press(start, y, gfx.PointerButtonPrimary); err != nil {
+		t.Fatal(err)
+	}
+	if err := driver.Move(after-1, y); err != nil {
+		t.Fatal(err)
+	}
+	if err := driver.Release(after-1, y, gfx.PointerButtonPrimary); err != nil {
+		t.Fatal(err)
+	}
+	if got := state.editor.label.Selection(); got != (text.Range{Start: suffix, End: suffix + 1}) {
+		t.Fatalf("drag over the visible label selected %+v, want %d..%d", got, suffix, suffix+1)
+	}
+}
+
 // A form dialog is not a menu: a press on the dimmed area beside it does
 // nothing, so a half-filled form is not lost by a stray click. Cancel, the close
 // button and Escape still cancel it.
@@ -234,7 +294,6 @@ func TestFormDialogsKeepTypedContentWhenPressedOutside(t *testing.T) {
 		{"form", func(_ *testing.T, s *State) {
 			s.openForm(formDialog{title: "Test form", submit: "Save"}, formField{label: "Name"})
 		}, openModal(modalForm), hitFormFieldList.At(0)},
-		{"snippet", func(_ *testing.T, s *State) { s.openSnippetDialog(-1) }, openModal(modalSnippet), hitSnippetName},
 		{"move-group", func(_ *testing.T, s *State) {
 			s.Click(hitHostList.At(int(s.hosts[0].ID)))
 			s.Click(hitMoveHostGroup)
@@ -332,8 +391,6 @@ func TestConvertedDialogBodiesTakeRealPointerEvents(t *testing.T) {
 			func(s *State) bool { return s.autofillRules.send == autofill.SendText }},
 		{"forward", func(s *State) { s.openForwardDialog() }, hitForwardDialogResume,
 			func(s *State) bool { return s.forwardEditor.resume }},
-		{"snippet", func(s *State) { s.openSnippetDialog(-1) }, hitSnippetRun,
-			func(s *State) bool { return !s.snippets.run }},
 		{"jump route", func(s *State) { s.openProxyDialog() }, hitProxyDialogViaShell,
 			func(s *State) bool { return s.proxyEditor.viaShell }},
 		{"form", func(s *State) {
@@ -384,5 +441,191 @@ func TestVaultUnlockBodyTakesRealPointerAndText(t *testing.T) {
 	}
 	if got := state.secrets.unlock.String(); got != "master password" {
 		t.Fatalf("typing reached %q", got)
+	}
+}
+
+// The password/MFA prompt is not a menu: losing focus or clicking beside the
+// dialog (for example when switching back from an authenticator app) must not
+// discard typed input or cancel the connection. Cancel, close and Escape still
+// cancel it explicitly.
+func TestPasswordDialogKeepsInputAndConnectionWhenPressedOutside(t *testing.T) {
+	t.Run("outside click keeps MFA input and submits", func(t *testing.T) {
+		world, options := newWorld(t)
+		state := newTestState(t, options)
+		fake := connect(t, state, world)
+		fake.set(func(s *sshconn.Status) {
+			s.Phase, s.Attempt = sshconn.PhasePasswordPrompt, 1
+			s.Questions = []sshconn.Question{{Text: "Verification code: ", Secret: true}}
+		})
+		state.Wake()
+		if state.modal != modalPassword {
+			t.Fatalf("modal = %d, want modalPassword", state.modal)
+		}
+
+		driver := modalEventDriver(t, state)
+		clickPaintedHit(t, driver, hitPasswordField)
+		if err := driver.Type("123"); err != nil {
+			t.Fatal(err)
+		}
+		if err := driver.LoseFocus(); err != nil {
+			t.Fatal(err)
+		}
+		if err := driver.DeactivateWindow(); err != nil {
+			t.Fatal(err)
+		}
+		x, y := dialogOutsidePoint(t, driver)
+		if err := driver.Click(x, y); err != nil {
+			t.Fatal(err)
+		}
+		if state.modal != modalPassword || fake.canceled != 0 {
+			t.Fatalf("pressing beside the MFA dialog canceled the connection: modal=%d canceled=%d", state.modal, fake.canceled)
+		}
+		if editor := state.EditorFor(hitPasswordField); editor == nil || editor.String() != "123" {
+			t.Fatalf("pressing beside the MFA dialog lost typed input: %v", editor)
+		}
+
+		clickPaintedHit(t, driver, hitPasswordField)
+		if err := driver.Type("456"); err != nil {
+			t.Fatal(err)
+		}
+		if err := driver.Key(gfx.KeyEnter, 0); err != nil {
+			t.Fatal(err)
+		}
+		if state.modal != modalNone || fake.canceled != 0 {
+			t.Fatalf("submitting MFA failed: modal=%d canceled=%d", state.modal, fake.canceled)
+		}
+		if len(fake.answers) != 1 || len(fake.answers[0]) != 1 || fake.answers[0][0] != "123456" {
+			t.Fatalf("submitted MFA answers = %v, want [[123456]]", fake.answers)
+		}
+	})
+
+	t.Run("escape still cancels explicitly", func(t *testing.T) {
+		world, options := newWorld(t)
+		state := newTestState(t, options)
+		fake := connect(t, state, world)
+		fake.set(func(s *sshconn.Status) {
+			s.Phase, s.Attempt = sshconn.PhasePasswordPrompt, 1
+			s.Questions = []sshconn.Question{{Text: "Verification code: ", Secret: true}}
+		})
+		state.Wake()
+
+		driver := modalEventDriver(t, state)
+		if err := driver.Key(gfx.KeyEscape, 0); err != nil {
+			t.Fatal(err)
+		}
+		if state.modal != modalNone || fake.canceled != 1 {
+			t.Fatalf("Escape did not cancel the password prompt: modal=%d canceled=%d", state.modal, fake.canceled)
+		}
+	})
+}
+
+func TestHostKeyDialogEnterAcceptsFirstConnectionAndRejectsChangedKey(t *testing.T) {
+	t.Run("first connection trusts and saves on Enter", func(t *testing.T) {
+		world, options := newWorld(t)
+		state := newTestState(t, options)
+		fake := connect(t, state, world)
+		fake.set(func(s *sshconn.Status) { s.Phase = sshconn.PhaseHostKeyPrompt; s.HostKey = testHostKey })
+		state.Wake()
+
+		driver := modalEventDriver(t, state)
+		if err := driver.Key(gfx.KeyEnter, 0); err != nil {
+			t.Fatal(err)
+		}
+		if state.modal != modalNone || len(fake.trusted) != 1 || !fake.trusted[0] || fake.rejected != 0 {
+			t.Fatalf("Enter on first host-key prompt: modal=%d trusted=%v rejected=%d, want trusted=[true]", state.modal, fake.trusted, fake.rejected)
+		}
+	})
+
+	t.Run("changed host key rejects on Enter", func(t *testing.T) {
+		world, options := newWorld(t)
+		state := newTestState(t, options)
+		fake := connect(t, state, world)
+		changed := sshconn.HostKeyInfo{
+			Address: "prod.example.com:22", Type: "ssh-ed25519", Fingerprint: "SHA256:NEW",
+			Changed: true, Known: []string{"SHA256:OLD"}, File: "/tmp/known_hosts",
+		}
+		fake.set(func(s *sshconn.Status) { s.Phase = sshconn.PhaseHostKeyPrompt; s.HostKey = changed })
+		state.Wake()
+
+		driver := modalEventDriver(t, state)
+		if err := driver.Key(gfx.KeyEnter, 0); err != nil {
+			t.Fatal(err)
+		}
+		if state.modal != modalNone || len(fake.trusted) != 0 || fake.rejected != 1 {
+			t.Fatalf("Enter on changed host-key prompt: modal=%d trusted=%v rejected=%d, want rejected=1", state.modal, fake.trusted, fake.rejected)
+		}
+	})
+}
+
+// The masked SSH password field should show a caret before any typing and
+// immediately on refocus, including when its previous blink phase was dark.
+func TestSSHPasswordDialogShowsTheCaretOnFocus(t *testing.T) {
+	world, options := newWorld(t)
+	state := newTestState(t, options)
+	fake := connect(t, state, world)
+	fake.set(func(status *sshconn.Status) {
+		status.Phase, status.Attempt = sshconn.PhasePasswordPrompt, 1
+		status.Questions = []sshconn.Question{
+			{Text: "Password: ", Secret: true},
+			{Text: "Verification code: ", Secret: true},
+		}
+	})
+	state.Wake()
+	if state.modal != modalPassword {
+		t.Fatalf("modal = %d, want password prompt", state.modal)
+	}
+	driver := modalEventDriver(t, state)
+	// Let the modal's opening fade finish inside the caret's first lit phase.
+	if err := driver.Advance(200 * time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	hasCaret := func() bool {
+		snapshot := driver.Snapshot()
+		var bounds gfx.Rect
+		for _, hit := range snapshot.Hits {
+			if hit.ID == hitPasswordField && hit.Role == gfx.RoleTextField && !hit.IsLabel {
+				bounds = hit.Bounds
+				break
+			}
+		}
+		if bounds.Width == 0 {
+			t.Fatal("password input not found in the painted dialog")
+		}
+		for _, primitive := range snapshot.Primitives {
+			r := primitive.Bounds
+			if r.Width == 1 && r.Height >= 10 &&
+				r.X > bounds.X && r.X < bounds.X+bounds.Width &&
+				r.Y > bounds.Y && r.Y+r.Height < bounds.Y+bounds.Height {
+				return true
+			}
+		}
+		return false
+	}
+	if got := driver.Snapshot().Focused; got != hitPasswordField {
+		t.Fatalf("password prompt focused %v, want password field %v", got, hitPasswordField)
+	}
+	if !hasCaret() {
+		t.Fatal("the initially focused password field did not paint a caret")
+	}
+	if err := driver.Advance(400 * time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	if hasCaret() {
+		t.Fatal("the password caret did not blink off")
+	}
+	clickPaintedHit(t, driver, hitPasswordField)
+	if !hasCaret() {
+		t.Fatal("clicking the already-focused password field did not restart its caret")
+	}
+	if err := driver.Advance(components.CaretBlinkHalf + time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	clickPaintedHit(t, driver, hitPasswordFields.At(2))
+	if hasCaret() {
+		t.Fatal("the unfocused password field painted a caret")
+	}
+	clickPaintedHit(t, driver, hitPasswordField)
+	if driver.Snapshot().Focused != hitPasswordField || !hasCaret() {
+		t.Fatal("refocusing the password field left the caret in its previous dark phase")
 	}
 }

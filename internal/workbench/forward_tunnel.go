@@ -20,10 +20,11 @@ type forwardTunnel struct {
 	// at that point.
 	connected bool
 	// retryAttempt counts automatic retries after a lost connection, and
-	// retryDue is when the next dial is made. A zero retryDue means no retry is
-	// waiting.
+	// retryPending/retryDue track when the next dial is made.
 	retryAttempt int
+	retryPending bool
 	retryDue     time.Duration
+	retryStop    func()
 	closed       bool
 }
 
@@ -75,13 +76,18 @@ func (state *State) dialForwardTunnel(tunnel *forwardTunnel) {
 		session.conn.Cancel()
 	}
 	session.version, session.phase = 0, sshconn.PhaseConnecting
-	session.attempt, session.answered, session.otpSent = 0, 0, false
+	session.attempt, session.round, session.answered, session.otpSent, session.passwordSaveChoice = 0, 0, 0, nil, false
 	session.questions, session.identity = nil, ""
 	session.hostKey, session.err = sshconn.HostKeyInfo{}, nil
 	session.endpoint = sshconn.Endpoint{Host: tunnel.host.Address, Port: tunnel.host.Port, User: state.login(tunnel.host)}
 	tunnel.connected = false
+	if tunnel.retryStop != nil {
+		tunnel.retryStop()
+		tunnel.retryStop = nil
+	}
+	tunnel.retryPending = false
 	tunnel.retryDue = 0
-	if !tunnel.host.isSSH() || tunnel.host.mosh() {
+	if !tunnel.host.isSSH() || tunnel.host.bootTerminal() {
 		state.failForwardTunnel(tunnel, errors.New(state.messages.ForwardHostUnavailable))
 		return
 	}
@@ -100,7 +106,7 @@ func (state *State) pumpForwardTunnels() {
 	now := state.now()
 	for index := 0; index < len(state.forwardTunnels); {
 		tunnel := state.forwardTunnels[index]
-		if tunnel.retryDue != 0 && now >= tunnel.retryDue {
+		if tunnel.retryPending && now >= tunnel.retryDue {
 			state.dialForwardTunnel(tunnel)
 			if tunnel.closed {
 				// The dial was refused outright: the tunnel removed itself, and
@@ -129,6 +135,7 @@ func (state *State) adoptForwardTunnelStatus(tunnel *forwardTunnel, status sshco
 	session.version = status.Version
 	session.phase = status.Phase
 	session.attempt = status.Attempt
+	session.round = status.Round
 	session.hostKey = status.HostKey
 	session.questions = status.Questions
 	session.identity = status.IdentityPath
@@ -173,8 +180,11 @@ func (state *State) startForwardTunnelForwards(tunnel *forwardTunnel) {
 }
 
 // failForwardTunnel answers a lost or refused transport. Forwards that asked to
-// resume stay waiting while the automatic reconnect settings allow another
-// attempt; every other one stops where it is.
+// resume stay waiting while automatic reconnect is on; every other one stops
+// where it is. A background forward is a service, so its wait does not end with
+// the tab retry budget: a latency spike can outlast those attempts while the
+// network path stays the same, which is why the next attempt is always
+// scheduled rather than left to a link change.
 func (state *State) failForwardTunnel(tunnel *forwardTunnel, err error) {
 	if tunnel == nil || tunnel.closed {
 		return
@@ -192,8 +202,7 @@ func (state *State) failForwardTunnel(tunnel *forwardTunnel, err error) {
 			forward.runnerVersion = 0
 		}
 		forward.starting, forward.startID = false, 0
-		if forward.Resume && retryable && state.connectionReconnect != reconnectOff &&
-			state.connectionReconnect.permits(tunnel.retryAttempt+1) {
+		if forward.Resume && retryable && state.connectionReconnect != reconnectOff {
 			forward.pending = true
 			forward.lastError = ""
 			forward.refresh(state.messages, state.forwardHostAvailable(*forward))
@@ -210,8 +219,14 @@ func (state *State) failForwardTunnel(tunnel *forwardTunnel, err error) {
 	}
 	if waiting > 0 {
 		tunnel.retryAttempt++
-		tunnel.retryDue = state.now() + reconnectDelay(tunnel.retryAttempt)
+		delay := reconnectDelay(tunnel.retryAttempt)
+		tunnel.retryPending = true
+		tunnel.retryDue = state.now() + delay
 		tunnel.connected = false
+		if tunnel.retryStop != nil {
+			tunnel.retryStop()
+		}
+		tunnel.retryStop = state.scheduleWake(delay)
 		if tunnel.session.conn != nil {
 			tunnel.session.conn.Cancel()
 			tunnel.session.conn = nil
@@ -265,6 +280,11 @@ func (state *State) closeForwardTunnel(tunnel *forwardTunnel) {
 	}
 	tunnel.closed = true
 	tunnel.connected = false
+	if tunnel.retryStop != nil {
+		tunnel.retryStop()
+		tunnel.retryStop = nil
+	}
+	tunnel.retryPending = false
 	tunnel.retryDue = 0
 	if tunnel.session.conn != nil {
 		tunnel.session.conn.Cancel()
@@ -289,17 +309,16 @@ func (state *State) closeForwardTunnels() {
 	}
 }
 
-// settleForwardTunnelReconnects stops the tunnels that wait for an automatic
-// retry the current policy no longer allows.
+// settleForwardTunnelReconnects stops the tunnels that wait for a retry when
+// automatic reconnect is turned off.
 func (state *State) settleForwardTunnelReconnects() {
 	for index := 0; index < len(state.forwardTunnels); {
 		tunnel := state.forwardTunnels[index]
-		if tunnel.retryDue == 0 {
+		if !tunnel.retryPending {
 			index++
 			continue
 		}
-		if state.connectionReconnect == reconnectOff ||
-			state.connectionReconnect == reconnectThree && tunnel.retryAttempt >= 3 {
+		if state.connectionReconnect == reconnectOff {
 			state.abandonForwardTunnel(tunnel)
 			continue
 		}
